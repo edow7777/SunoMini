@@ -1,0 +1,23 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SUNO Mini — 歌詞カバー</title>
+  <link rel="stylesheet" href="/cover.css">
+  <script src="/lyrics-timeline.js" defer></script>
+  <script src="/cover.js" defer></script>
+</head>
+<body>
+  <article id="card" hidden aria-label="歌詞連動カバー">
+    <div class="art"><img id="cover" alt="曲のカバー" hidden><video id="motion" muted loop playsinline preload="auto" hidden></video></div>
+    <div class="shade"></div>
+    <header><span class="logo"><i></i>SUNO MINI</span><span id="state">NOW PLAYING</span></header>
+    <div class="content">
+      <div id="lyrics" class="lyrics" aria-live="off"><p id="previous"></p><p id="current"></p><p id="next"></p><span id="message"></span></div>
+      <div class="details"><p id="artist"></p><h1 id="title"></h1></div>
+      <footer><div class="timeline"><div id="progress"></div></div><div class="clock"><span id="time"></span><span id="queue"></span><span id="duration"></span></div></footer>
+    </div>
+  </article>
+</body>
+</html>

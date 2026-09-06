@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <title>SUNO Mini — OBS</title>
+  <link rel="stylesheet" href="/overlay.css">
+  <script src="/overlay.js" defer></script>
+</head>
+<body>
+  <article id="card" hidden aria-label="現在の曲">
+    <div class="cover"><span class="fallback" aria-hidden="true">♪</span><img id="cover" alt="曲のジャケット" hidden></div>
+    <div class="info">
+      <div class="top">
+        <div class="status"><span class="equalizer" aria-hidden="true"><i></i><i></i><i></i><i></i></span><span id="state">NOW PLAYING</span></div>
+        <span class="brand">SUNO <span>MINI</span></span>
+      </div>
+      <h1 id="title"></h1>
+      <div class="byline"><p id="artist"></p><span id="queue"></span></div>
+      <div class="bottom"><div class="track"><div id="progress"></div></div><span id="time">0:00 / 0:00</span></div>
+    </div>
+  </article>
+</body>
+</html>

@@ -1,0 +1,21 @@
+# User settings, SUNO login sessions, and browser caches
+/data/
+
+# Build outputs and local test results
+/work/
+/bin/
+/obj/
+/.vs/
+*.exe
+*.pdb
+*.lnk
+*.zip
+*.log
+*.tmp
+*.user
+*.suo
+
+# Local environment settings
+.env
+.env.*
+!.env.example

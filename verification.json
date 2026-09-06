@@ -1,0 +1,168 @@
+{
+  "ok": true,
+  "version": "0.6.0",
+  "verifiedAt": "2026-09-06T22:17:54.006926+00:00",
+  "hashes": {
+    "SunoMini.exe": "cb78ae5578bcc75c3b6086a3c2291468eb4eebffb2d820bc7f43f2cf6517c872",
+    "Player.cs": "2e4eda47d86ee143d056bf1d1a529800958798a061fe9b8744fad334b3eb1e3b",
+    "Skin.cs": "d85c7af414415777bd4b838a6592a41f4ecbf019f9380881bdc0efe897c1644c",
+    "CoverWindow.cs": "a9efc3d04fdde328f04d2ec443949081f229853c03074fbb7ef6d0a61c38a822",
+    "player-bridge.js": "04315875a953a67affe6c74c5bc1e39e87d5534d574679e99be541b7a7761d16",
+    "web/cover.html": "df79016233856677f2b9f776368e5d17f352be0210612a4f20a1f0e37f8b7029",
+    "web/cover.js": "35052f749537a6e3f4d5e13dbc0acb1e0a851b0fac528daab7e7492144408591",
+    "app.manifest": "679435be90a3a016cc618745552e2e103a9c2e618a582bfb4454e3b3ddfeeba5"
+  },
+  "reports": {
+    "playback": {
+      "ok": true,
+      "checks": [
+        "same-playlist DOM replacement preserves queue and deferred start; new navigation clears it",
+        "unhandled first click after page load retries same song, bounded to two attempts",
+        "all: natural last-to-first, off: no wrap and duplicate ended remains owned",
+        "one + shuffle=false: only natural end repeats; manual next/previous works",
+        "one + shuffle=true: only natural end repeats; manual next/previous works",
+        "shuffle/off: each track once, history back/forward, stop at exhausted cycle",
+        "shuffle/all: complete cycles and no same song across cycle boundary",
+        "mode changes and polling preserve time, paused state, and shuffle progress",
+        "rapid next uses requested target; pause while loading survives delayed playback",
+        "failed next does not consume random order; stale load reports error",
+        "one-song playlist: off",
+        "one-song playlist: all",
+        "one-song playlist: one",
+        "empty/incomplete queue, invalid commands, external selection and navigation reset"
+      ]
+    },
+    "nativeControls": {
+      "ok": true,
+      "checks": [
+        "legacy repeat migration",
+        "new settings round trip",
+        "native repeat cycle",
+        "native shuffle toggle",
+        "registration preserved",
+        "cover transport routes",
+        "cover render avoids toggle loop",
+        "empty cover disables transport"
+      ]
+    },
+    "coverRecovery": {
+      "ok": true,
+      "checks": [
+        "normal frames and looping survive resize without reloading",
+        "resize freezes with advancing currentTime detected by missing frames; video only rebuilt",
+        "recovery settles without repeated reloads",
+        "continuous resize is coalesced",
+        "intentional pause and resize never restart cover video",
+        "lyrics toggle changes visibility only",
+        "unrelated persistent stall still limited to two retries",
+        "track change cancels an obsolete resize probe"
+      ]
+    },
+    "reloadStartup": {
+      "ok": true,
+      "checks": [
+        "immediate post-reload start 1",
+        "immediate post-reload start 2",
+        "immediate post-reload start 3"
+      ],
+      "count": 17,
+      "track": "daddb976-6ba1-4f52-8c0f-ef85bf667c3d",
+      "position": 0.358095,
+      "profile": "isolated; no login copied"
+    }
+  },
+  "nativePlaybackAndCover": {
+    "passedChecks": [
+      "repeat off stops at actual audio end",
+      "repeat all wraps at actual audio end",
+      "repeat one restarts same audio",
+      "cover shuffle and manual next/previous work with repeat one",
+      "cover repeat icon cycles all three modes",
+      "cover pause/resume and stop at start",
+      "lyrics ON/OFF shared with OBS state without interrupting playback",
+      "video presents frames and audio advances across three native window sizes",
+      "playlist reload preserves modes and clears old queue"
+    ],
+    "resizeChecks": [
+      {
+        "width": 360,
+        "height": 620,
+        "before": {
+          "frames": 86,
+          "lyricsVisible": true,
+          "paused": false,
+          "resizeRecoveries": 0,
+          "time": 1.581903,
+          "videoRecoveries": 0
+        },
+        "after": {
+          "frames": 243,
+          "lyricsVisible": true,
+          "paused": false,
+          "resizeRecoveries": 0,
+          "time": 4.42464,
+          "videoRecoveries": 0
+        },
+        "audioBefore": 1.714807,
+        "audioAfter": 4.978757
+      },
+      {
+        "width": 620,
+        "height": 940,
+        "before": {
+          "frames": 244,
+          "lyricsVisible": true,
+          "paused": false,
+          "resizeRecoveries": 0,
+          "time": 4.426849,
+          "videoRecoveries": 0
+        },
+        "after": {
+          "frames": 275,
+          "lyricsVisible": true,
+          "paused": false,
+          "resizeRecoveries": 1,
+          "time": 5.068327,
+          "videoRecoveries": 0
+        },
+        "audioBefore": 4.978757,
+        "audioAfter": 8.180072
+      },
+      {
+        "width": 456,
+        "height": 820,
+        "before": {
+          "frames": 275,
+          "lyricsVisible": true,
+          "paused": false,
+          "resizeRecoveries": 1,
+          "time": 5.069134,
+          "videoRecoveries": 0
+        },
+        "after": {
+          "frames": 435,
+          "lyricsVisible": true,
+          "paused": false,
+          "resizeRecoveries": 1,
+          "time": 7.905015,
+          "videoRecoveries": 0
+        },
+        "audioBefore": 8.180072,
+        "audioAfter": 11.029838
+      }
+    ],
+    "remainingFailureInThatRun": "Immediate playback after reloading accepted a snapshot from the previous document. The final navigation guard was then verified by three consecutive reload/start cycles in the isolated native process.",
+    "testSettingsDirectory": "separate from user settings"
+  },
+  "priorVerification": {
+    "version": "0.5.1",
+    "picker": "disposed-menu exception reproduced before fix; 24 selections after fix",
+    "library": "URL normalization, local registration deletion, empty list persistence"
+  },
+  "limitations": [
+    "Live SUNO checks use the registered 17-song playlist; full randomized cycles are tested with the actual bridge in an isolated DOM harness",
+    "OBS itself has not been tested",
+    "Previously loaded OBS/browser pages need a refresh to receive the new lyrics toggle and video recovery script",
+    "Earlier Codex in-app browser video stall is not claimed resolved; native cover resize is verified"
+  ]
+}
