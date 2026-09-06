@@ -116,4 +116,10 @@ SunoMini.exeに専用アイコンを組み込み、アプリ本体・歌詞カ�
 
 ソース: `Player.cs`、`Skin.cs`、`CoverWindow.cs`、`player-bridge.js`、`media-bridge.js`、`web/`。同梱の `build.ps1` で再ビルドできます。WebView2 SDK 1.0.4191.47の配布ライセンスは `WebView2-LICENSE.txt` に同梱しています。
 
+## ライセンス
+
+本プロジェクトのコードと同梱アイコンは [MIT License](LICENSE) で提供します。著作権表示とライセンス文を保持すれば、再利用・改変・商用利用・再配布が可能です。
+
+同梱のWebView2ライブラリには、[Microsoftのライセンス](WebView2-LICENSE.txt) が別途適用されます。
+
 参考: [Microsoft WebView2のWinForms対応](https://learn.microsoft.com/en-us/microsoft-edge/webview2/get-started/winforms)、[WebView2 Runtimeの配布](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)、[OBSのブラウザソース](https://obsproject.com/kb/browser-source)。

@@ -50,4 +50,4 @@ node .\tests\test-cover.cjs
 
 `data/` 全体、ログインセッション、個人設定、生成されたexe、ショートカット、ログ、作業用ファイルは `.gitignore` で除外します。`data` を削除しないでください。SUNOへのログイン状態と登録内容は、このGitリポジトリとは別にローカルで保持されます。
 
-Gitへの保存と、GitHubなどのリモートへの公開は別の操作です。この初期化ではローカルに履歴を作成します。
+GitHubの公開リポジトリは [edow7777/SunoMini](https://github.com/edow7777/SunoMini) です。ローカルのコミットは `git push origin main` で反映します。コミット前に `git diff --cached` で保存対象を確認してください。
