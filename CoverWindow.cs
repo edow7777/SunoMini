@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Drawing;
 using System.IO;
 using System.Threading.Tasks;
@@ -7,7 +7,7 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 public sealed class CoverWindow : Form {
-    const string Url="http://127.0.0.1:9865/cover";
+    const string Url=PlayerForm.CoverObsUrl;
     readonly WebView2 visual=new WebView2();
     readonly string data;
     Task initialization;
@@ -15,22 +15,63 @@ public sealed class CoverWindow : Form {
     readonly ModernToggle lyrics=new ModernToggle();
     readonly ToolTip tips=new ToolTip();
     readonly System.Windows.Forms.Timer resizeTimer=new System.Windows.Forms.Timer{Interval=350};
-    bool updating;
+    bool updating,embedded,disposingContent,arranging,controlsCollapsed;
+    readonly Panel content=new Panel{Dock=DockStyle.Fill};
+    readonly Panel toolbar=new Panel{Dock=DockStyle.Top,Height=78,BackColor=Skin.Background};
+    readonly Panel transport=new Panel{Dock=DockStyle.Bottom,Height=190,BackColor=Skin.Background};
+    readonly ModernButton copy=new ModernButton(),retry=new ModernButton(),login=new ModernButton();
+    readonly ModernButton docking=new ModernButton();
+    readonly ModernButton fold=new ModernButton();
+    readonly ModernButton theme=new ModernButton();
+    readonly ModernToggle top=new ModernToggle();
+    Rectangle detachedBounds;
+    public VolumeControls VolumePanel {get;private set;}
+    public bool ControlsCollapsed {
+        get {return controlsCollapsed;}
+        set {
+            if(controlsCollapsed==value)return;
+            controlsCollapsed=value;
+            if(!embedded) {
+                Size previous=Size;
+                MinimumSize=controlsCollapsed?new Size(300,360):new Size(360,640);
+                Size=new Size(Math.Max(MinimumSize.Width,previous.Width),Math.Max(MinimumSize.Height,previous.Height+(controlsCollapsed?-188:188)));
+                Rectangle work=Screen.FromControl(this).WorkingArea;
+                Location=new Point(Math.Max(work.Left,Math.Min(Left,work.Right-Width)),Math.Max(work.Top,Math.Min(Top,work.Bottom-Height)));
+            }
+            ArrangeControls();
+            if(ControlsCollapsedChanged!=null)ControlsCollapsedChanged();
+        }
+    }
+    public event Action ControlsCollapsedChanged;
+    public event Action ThemeRequested;
+    public event Action DockRequested,RetryLyricsRequested,LoginRequested;
     public event Action<string> TransportRequested;
     public event Action ShuffleRequested,RepeatRequested,LyricsRequested;
     public CoverWindow(string dataDirectory) {
-        data=dataDirectory; Text="歌詞カバー — SUNO Mini"; ClientSize=new Size(456,820); MinimumSize=new Size(360,590);
+        data=dataDirectory; Text="歌詞カバー — SUNO Mini"; ClientSize=new Size(456,910); MinimumSize=new Size(360,640);
         Icon=System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition=FormStartPosition.CenterScreen; BackColor=Skin.Background; ForeColor=Skin.Ink;
         Font=new Font("Yu Gothic UI",9);
-        Panel toolbar=new Panel {Dock=DockStyle.Top,Height=44,BackColor=Skin.Background};
-        ModernButton copy=new ModernButton {Text="OBS URLをコピー",AccessibleName="歌詞カバーのOBS URLをコピー",Bounds=new Rectangle(12,7,164,30),BackColor=Skin.Surface,ForeColor=Skin.Ink};
-        copy.Click+=delegate {Clipboard.SetText(Url);copy.Text="コピー済み  480 × 720";};
-        ModernToggle top=new ModernToggle {Text="最前面",Bounds=new Rectangle(194,9,105,26),BackColor=Skin.Background,ForeColor=Skin.Muted};
-        top.CheckedChanged+=delegate {TopMost=top.Checked;};
+        copy.Text="正方形OBS URL";copy.AccessibleName="正方形Cover＋歌詞のOBS URLをコピー・640×640";copy.BackColor=Skin.Surface;copy.ForeColor=Skin.Ink;
+        copy.Click+=delegate {Clipboard.SetText(Url);copy.Text="コピー済み";};
+        tips.SetToolTip(copy,"正方形Cover＋歌詞用。OBSブラウザーソースは幅640・高さ640に設定してください。");
+        top.Text="最前面";top.Bounds=new Rectangle(154,9,88,26);top.BackColor=Skin.Background;top.ForeColor=Skin.Muted;
+        top.CheckedChanged+=delegate {if(!embedded)TopMost=top.Checked;};
         toolbar.Controls.Add(copy);toolbar.Controls.Add(top);
+        theme.BackColor=Skin.Surface;theme.ForeColor=Skin.Ink;toolbar.Controls.Add(theme);
+        theme.Click+=delegate{if(ThemeRequested!=null)ThemeRequested();};
+        docking.Text="本体と合体";docking.BackColor=Skin.Surface;docking.ForeColor=Skin.Ink;
+        docking.AccessibleName="本体と合体 / 分離";toolbar.Controls.Add(docking);
+        docking.Click+=delegate{if(DockRequested!=null)DockRequested();};
+        retry.Text="歌詞を再取得";retry.AccessibleName="歌詞だけを再取得";retry.BackColor=Skin.Surface;retry.ForeColor=Skin.Ink;
+        login.Text="SUNOログイン";login.AccessibleName="再生用SUNO画面を開く";login.BackColor=Skin.Surface;login.ForeColor=Skin.Ink;
+        retry.Click+=delegate{if(RetryLyricsRequested!=null)RetryLyricsRequested();};
+        login.Click+=delegate{if(LoginRequested!=null)LoginRequested();};
+        tips.SetToolTip(retry,"本体のログイン状態を使って歌詞だけを再取得します。曲は再読み込みしません。");
+        tips.SetToolTip(login,"本体と同じ再生用SUNO画面を開きます。別のログイン画面は作りません。");
+        toolbar.Controls.Add(retry);toolbar.Controls.Add(login);
+        toolbar.Resize+=delegate{ArrangeControls();};
         visual.Dock=DockStyle.Fill;visual.DefaultBackgroundColor=Skin.Background;
-        Panel transport=new Panel{Dock=DockStyle.Bottom,Height=96,BackColor=Skin.Background};
         ModernButton[] buttons={shuffle,previous,play,stop,next,repeat};
         string[] glyphs={"shuffle","previous","play","stop","next","repeat"};
         string[] names={"ランダム再生","前の曲","再生 / 一時停止","停止して曲の先頭へ","次の曲","リピート"};
@@ -40,12 +81,66 @@ public sealed class CoverWindow : Form {
         shuffle.Click+=delegate {if(ShuffleRequested!=null)ShuffleRequested();};repeat.Click+=delegate {if(RepeatRequested!=null)RepeatRequested();};
         lyrics.Text="歌詞を表示";lyrics.AccessibleName="歌詞の表示をオン・オフ";lyrics.BackColor=Skin.Background;lyrics.ForeColor=Skin.Ink;transport.Controls.Add(lyrics);
         lyrics.CheckedChanged+=delegate {if(!updating&&LyricsRequested!=null)LyricsRequested();};
-        Action layout=delegate {int left=(transport.Width-306)/2;for(int i=0;i<buttons.Length;i++)buttons[i].SetBounds(left+i*52,8,46,42);lyrics.SetBounds((transport.Width-140)/2,60,140,26);};
-        transport.Resize+=delegate {layout();};layout();
-        Controls.Add(visual);Controls.Add(toolbar);Controls.Add(transport);
+        VolumePanel=new VolumeControls();transport.Controls.Add(VolumePanel);
+        fold.BackColor=Skin.Surface;fold.ForeColor=Skin.Ink;fold.Font=new Font("Yu Gothic UI",8F);
+        fold.Click+=delegate {ControlsCollapsed=!ControlsCollapsed;};transport.Controls.Add(fold);
+        transport.Resize+=delegate {ArrangeControls();};
+        content.Controls.Add(visual);content.Controls.Add(toolbar);content.Controls.Add(transport);Controls.Add(content);
+        ArrangeControls();ApplyTheme();
         resizeTimer.Tick+=async delegate {resizeTimer.Stop();if(visual.CoreWebView2!=null&&!IsDisposed)try{await Script("window.SunoMiniCover?.layoutChanged()");}catch(Exception error){System.Diagnostics.Trace.WriteLine("Cover layout check: "+error.Message);}};
-        Resize+=delegate {resizeTimer.Stop();if(WindowState!=FormWindowState.Minimized)resizeTimer.Start();};
-        FormClosed+=delegate {resizeTimer.Dispose();tips.Dispose();visual.Dispose();};
+        content.Resize+=delegate {if(disposingContent)return;resizeTimer.Stop();if(embedded||WindowState!=FormWindowState.Minimized)resizeTimer.Start();};
+        FormClosing+=delegate(object sender,FormClosingEventArgs e){if(e.CloseReason==CloseReason.UserClosing){e.Cancel=true;Hide();}};
+    }
+    void ArrangeControls() {
+        if(VolumePanel==null||arranging||disposingContent)return;
+        arranging=true;
+        toolbar.SuspendLayout();transport.SuspendLayout();
+        try {
+            bool collapsed=!embedded&&controlsCollapsed;
+            top.Visible=docking.Visible=theme.Visible=!embedded;
+            copy.Visible=retry.Visible=!collapsed;
+            login.Visible=!embedded&&!collapsed;
+            ModernButton[] buttons={shuffle,previous,play,stop,next,repeat};
+            int left=(transport.Width-306)/2;
+            for(int i=0;i<buttons.Length;i++){buttons[i].Visible=!embedded&&!collapsed;buttons[i].SetBounds(left+i*52,8,46,42);}
+            VolumePanel.Visible=!embedded&&!collapsed;
+            fold.Visible=!embedded;fold.Text=collapsed?"操作を表示":"操作を収納";
+            fold.AccessibleName=collapsed?"再生操作と音量を表示":"再生操作と音量を収納";
+            tips.SetToolTip(fold,fold.AccessibleName);
+            toolbar.Height=embedded||collapsed?44:78;transport.Height=embedded?44:collapsed?36:190;
+            copy.SetBounds(10,embedded?7:43,embedded?176:120,embedded?30:28);
+            top.SetBounds(10,9,84,26);theme.SetBounds(104,7,32,30);
+            retry.SetBounds(embedded?194:138,embedded?7:43,embedded?138:98,embedded?30:28);
+            login.SetBounds(244,43,Math.Max(80,Math.Min(118,toolbar.Width-254)),28);docking.SetBounds(toolbar.Width-108,7,98,30);
+            if(embedded)lyrics.SetBounds((transport.Width-140)/2,9,140,26);
+            else lyrics.SetBounds(10,transport.Height-31,122,26);
+            fold.SetBounds(transport.Width-140,transport.Height-33,132,30);
+            VolumePanel.SetBounds(12,57,Math.Max(300,transport.Width-24),94);
+        } finally {transport.ResumeLayout();toolbar.ResumeLayout();arranging=false;}
+    }
+    public void ApplyTheme() {
+        Skin.ApplyTheme(this);Skin.ApplyTheme(content);visual.DefaultBackgroundColor=Skin.Background;
+        theme.Glyph=Skin.IsLight?"moon":"sun";
+        theme.AccessibleName=Skin.IsLight?"ナイトモードに切り替え":"白ベースに切り替え";
+        tips.SetToolTip(theme,theme.AccessibleName);
+    }
+    protected override void Dispose(bool disposing) {
+        if(disposing&&!disposingContent){disposingContent=true;resizeTimer.Stop();resizeTimer.Dispose();tips.Dispose();if(!content.IsDisposed)content.Dispose();}
+        base.Dispose(disposing);
+    }
+    public void AttachTo(Control host) {
+        if(embedded)return;
+        detachedBounds=WindowState==FormWindowState.Normal?Bounds:RestoreBounds;
+        Hide();embedded=true;TopMost=false;top.Enabled=false;
+        docking.Text="本体から分離";host.Controls.Add(content);content.Dock=DockStyle.Fill;ArrangeControls();content.Show();
+    }
+    public void Detach() {
+        if(!embedded)return;
+        embedded=false;MinimumSize=controlsCollapsed?new Size(300,360):new Size(360,640);
+        Controls.Add(content);content.Dock=DockStyle.Fill;content.Show();top.Enabled=true;TopMost=top.Checked;
+        docking.Text="本体と合体";ArrangeControls();
+        if(detachedBounds.Width>=MinimumSize.Width&&detachedBounds.Height>=MinimumSize.Height)Bounds=detachedBounds;
+        WindowState=FormWindowState.Normal;Show();Activate();
     }
     void Request(string command){if(TransportRequested!=null)TransportRequested(command);}
     public void UpdateControls(bool ready,bool playing,bool canPrevious,bool canNext,string mode,bool random,bool showLyrics) {
@@ -56,7 +151,7 @@ public sealed class CoverWindow : Form {
         repeat.AccessibleName=mode=="one"?"1曲リピート":mode=="all"?"全曲リピート":"リピートオフ";tips.SetToolTip(repeat,repeat.AccessibleName+"（クリック: オフ → 全曲 → 1曲）");repeat.Invalidate();
         updating=true;try{lyrics.Checked=showLyrics;lyrics.Text=showLyrics?"歌詞 ON":"歌詞 OFF";}finally{updating=false;}
     }
-    public Task Initialize() {return initialization??(initialization=InitializeCore());}
+    public Task Initialize() {if(initialization==null||initialization.IsFaulted||initialization.IsCanceled)initialization=InitializeCore();return initialization;}
     async Task InitializeCore() {
         var options=new CoreWebView2EnvironmentOptions();options.AdditionalBrowserArguments="--autoplay-policy=no-user-gesture-required";
         var env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(data,"cover-webview"),options);

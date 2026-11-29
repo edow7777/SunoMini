@@ -1,20 +1,28 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
 async function harness(){
-  let now=0,watchdog,pollAgain,animation,replacements=0,loads=0,frameId=0;
+  let now=0,watchdog,pollAgain,animation,replacements=0,loads=0,frameId=0,artDeadline;
   const elements={},events={};
-  const el=id=>elements[id]??={textContent:'',hidden:false,dataset:{},style:{},removeAttribute(name){delete this[name];}};
+  const fades=[];
+  const canvas=()=>({width:0,height:0,hidden:true,style:{},parentElement:{clientWidth:640,clientHeight:640},
+    getContext(){return {canvas:this,drawImage(){},globalAlpha:1};},animate(keyframes,options){
+      let finish,canceled=false;const finished=new Promise(resolve=>finish=resolve);
+      const fade={keyframes,options,finished,finish,cancel(){canceled=true;},get canceled(){return canceled;}};fades.push(fade);return fade;
+    }});
+  const el=id=>elements[id]??=(id==='outgoing-art'?canvas():{textContent:'',hidden:true,dataset:{},style:{},removeAttribute(name){delete this[name];}});
   function video(){return {id:'motion',hidden:true,dataset:{},style:{},paused:true,currentTime:0,duration:10,readyState:4,frames:new Map(),
     play(){this.paused=false;return Promise.resolve();},pause(){this.paused=true;},load(){loads++;this.currentTime=0;},
     requestVideoFrameCallback(f){const id=++frameId;this.frames.set(id,f);return id;},cancelVideoFrameCallback(id){this.frames.delete(id);},
     cloneNode(){const result=video();result.dataset={...this.dataset};result.src=this.src;return result;},replaceWith(next){elements.motion=next;replacements++;},removeAttribute(name){delete this[name];}};}
   elements.motion=video();
   const state={connected:true,index:0,count:1,lyricsEnabled:true,track:{id:'test',title:'Track',artist:'Artist',playing:true,position:2,duration:100,media:{id:'test',video:'https://cdn1.suno.ai/cover.mp4',lines:[{text:'Lyric',start:0,end:10}],lyricsStatus:'ready'}}};
-  const context={window:{addEventListener:(name,f)=>events[name]=f},document:{hidden:false,getElementById:el,addEventListener:(name,f)=>events[name]=f},performance:{now:()=>now},URL,AbortSignal,Promise,
-    setInterval:f=>{watchdog=f;},setTimeout:f=>{pollAgain=f;},requestAnimationFrame:f=>{animation=f;},fetch:async()=>({ok:true,json:async()=>state})};
+  const context={window:{addEventListener:(name,f)=>events[name]=f},document:{hidden:false,getElementById:el,createElement:canvas,addEventListener:(name,f)=>events[name]=f},performance:{now:()=>now},URL,AbortSignal,Promise,
+    getComputedStyle:element=>({opacity:element.style.opacity??'1'}),clearTimeout(){},
+    setInterval:f=>{watchdog=f;},setTimeout:(f,delay)=>{if(delay===4000)artDeadline=f;else pollAgain=f;return f;},requestAnimationFrame:f=>{animation=f;},fetch:async()=>({ok:true,json:async()=>state})};
   vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/lyrics-timeline.js'),'utf8'),context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/cover.js'),'utf8'),context);
   const flush=async()=>{for(let i=0;i<8;i++)await Promise.resolve();};await flush();
   return {state,elements,context,flush,get video(){return elements.motion;},get replacements(){return replacements;},get loads(){return loads;},
     tick(t,moving=false,frames=false){now=t;if(moving)elements.motion.currentTime=(t/1000)%10;if(frames){const current=elements.motion;for(const [id,f]of [...current.frames]){current.frames.delete(id);f();}}watchdog();},
+    fades,artTimeout(){artDeadline();},imageLoaded(){elements.cover.naturalWidth=640;elements.cover.naturalHeight=640;elements.cover.currentSrc=elements.cover.src;elements.cover.onload();},
     resize(){events.resize();},async poll(){await pollAgain();await flush();},frame(){animation();}};
 }
 (async()=>{
@@ -30,5 +38,23 @@ async function harness(){
   moving.state.lyricsEnabled=false;await moving.poll();moving.frame();assert.equal(moving.elements.lyrics.hidden,true);moving.state.lyricsEnabled=true;await moving.poll();assert.equal(moving.elements.lyrics.hidden,false);assert.equal(moving.replacements,0);checks.push('lyrics toggle changes visibility only');
   const capped=await harness();for(let t=500;t<=24000;t+=500){capped.tick(t);await capped.flush();}assert.equal(capped.replacements,2);assert.equal(capped.video.dataset.state,'stalled');checks.push('unrelated persistent stall still limited to two retries');
   const changed=await harness();changed.resize();changed.state.track.id='next';changed.state.track.media.video='https://cdn1.suno.ai/next.mp4';await changed.poll();changed.tick(2000,true,true);assert.equal(changed.replacements,0);checks.push('track change cancels an obsolete resize probe');
+  const art=await harness();
+  art.state.track.media.image='https://cdn1.suno.ai/first.jpg';await art.poll();art.imageLoaded();
+  assert.equal(art.fades.length,0);assert.equal(art.elements.cover.hidden,false);
+  art.state.track.media.image='https://cdn1.suno.ai/second.jpg';await art.poll();
+  assert.equal(art.elements['outgoing-art'].hidden,false);assert.equal(art.fades.length,0);
+  art.imageLoaded();assert.equal(art.fades.length,1);assert.equal(art.fades[0].options.duration,600);
+  art.fades[0].finish();await art.flush();assert.equal(art.elements['outgoing-art'].hidden,true);
+  checks.push('previous art remains while loading; 600ms fade begins only once replacement is ready');
+  art.state.track.media.image='https://cdn1.suno.ai/third.jpg';await art.poll();art.imageLoaded();
+  const obsolete=art.fades.at(-1);art.state.track.media.image='https://cdn1.suno.ai/fourth.jpg';await art.poll();
+  assert.equal(obsolete.canceled,true);art.imageLoaded();obsolete.finish();await art.flush();
+  assert.equal(art.elements['outgoing-art'].hidden,false);art.fades.at(-1).finish();await art.flush();
+  assert.equal(art.elements['outgoing-art'].hidden,true);assert.equal(art.replacements,0);
+  checks.push('rapid skip cancels old fade without hiding newer transition or rebuilding video');
+  art.state.track.media.image='https://cdn1.suno.ai/never-loads.jpg';await art.poll();art.artTimeout();
+  assert.equal(art.context.window.SunoMiniCover.diagnostics().artWaiting,false);
+  assert.equal(art.context.window.SunoMiniCover.diagnostics().artFading,true);
+  checks.push('failed or stalled artwork cannot retain the previous song indefinitely');
   if(process.argv[2])fs.writeFileSync(path.join(process.argv[2],'cover-qa.json'),JSON.stringify({ok:true,checks},null,2));console.log(JSON.stringify({ok:true,checks:checks.length}));
 })().catch(e=>{console.error(e);process.exitCode=1;});

@@ -1,53 +1,46 @@
-# SunoMiniの開発
+# SunoMini の開発
 
-このリポジトリは、2026-09-07時点のv0.6.0を初回コミットとして保存したものです。過去の作業をGitのコミット履歴として再現したものではありません。各版での機能追加・修正・実機検証の記録はREADMEと `verification.json` にあります。
+このリポジトリは v0.6.0 を初回コミットとして保存したもので、それ以前の作業を Git 履歴として再現したものではありません。この手順は v0.7.9 のソースを対象にしています。以前の [検証記録](verification.json) は初回公開版 v0.6.0 のものです。
 
 ## ビルド
 
-Windows x64、.NET Framework 4.8、Microsoft Edge WebView2 Runtimeを利用します。WebView2 SDKの必要なDLLはライセンスと一緒に管理しているため、このリポジトリを取得した後、そのままビルドできます。
+Windows x64、.NET Framework 4.8、Microsoft Edge WebView2 Runtime が必要です。`build.ps1` は .NET Framework の x64 C# コンパイラーを使い、同梱の WebView2 DLL と `SunoMini.ico` を参照します。
 
 ```powershell
 .\build.ps1
 .\SunoMini.exe
 ```
 
-ビルド先のexeが実行中の場合は、終了してからビルドしてください。実行ファイルは生成物としてGitから除外しています。アイコンのICO・PNG・SVGはソースと一緒に管理します。
+ビルド先の EXE が実行中の場合は終了してからビルドしてください。実行には DLL、`player-bridge.js`、`media-bridge.js`、`web/` などの同梱ファイルが必要です。EXE は生成物として Git から除外します。
+
+バージョンは本体左上または EXE の製品バージョンで確認できます。v0.7.9 配布版では `/health` とカバーフェード検証結果が v0.7.8、Windows のアプリケーションマニフェストが 0.6.0.0 の表記です。
 
 ## 回帰テスト
 
-Node.jsが必要です。次のコマンドでJavaScriptの再生順・動画復帰処理と、WinFormsの設定移行・アイコン操作を確認します。
+Node.js と上記の C# コンパイラーが必要です。
 
 ```powershell
 .\tests\run-tests.ps1
 ```
 
-テストは一時フォルダーで実行し、普段使う `data` やSUNOのログイン情報にはアクセスしません。保存先を指定する場合は、`-OutputDirectory <空の作業フォルダー>` を渡します。音源の通信やOBS実機を使う試験ではありません。
-
-個別のJavaScriptテストは次のように実行できます。
-
-```powershell
-node .\tests\test-modes.cjs
-node .\tests\test-cover.cjs
-```
-
-実音源での確認項目と制限はREADMEの「検証状況と制限」を参照してください。`verification.json` は配布したv0.6.0の検証記録で、そこにあるハッシュは当時の配布ファイルのものです。
+テストは既定では一時フォルダーに作業ファイルを作成します。保存先を指定する場合は `-OutputDirectory <空の作業フォルダー>` を渡してください。JavaScript の回帰テストと Windows のコントロール等のテストを実行します。これらの結果だけで実際の Suno 音源、受取先のログインや OBS 本体での動作を保証するものではありません。
 
 ## 構成
 
 | ファイル | 役割 |
 | --- | --- |
-| `Player.cs` | 本体UI、設定保存、SUNOとの連携、OBS表示サーバー |
-| `Skin.cs` | アイコンとカスタムUI、プレイリスト選択メニュー |
-| `CoverWindow.cs` | 歌詞カバーのウィンドウと操作バー |
-| `player-bridge.js` | 再生順、ランダム、リピート、曲送り |
-| `media-bridge.js` | カバー動画と同期歌詞の取得 |
-| `web/` | OBS表示と歌詞カバーの描画 |
-| `tests/` | オフラインで実行できる回帰テスト |
+| `Player.cs` | 本体 UI、設定保存、Suno 連携、OBS 表示サーバー |
+| `Skin.cs` | カスタム UI と選択メニュー |
+| `CoverWindow.cs` | 歌詞カバーのウィンドウと操作 |
+| `VolumeControls.cs` | 音量操作の UI |
+| `player-bridge.js` | 再生順や曲送り |
+| `media-bridge.js` | カバー動画と歌詞の取得 |
+| `initial-library.json` | 初回起動時の公開サンプル |
+| `web/` | OBS 表示と歌詞カバー |
+| `tests/` | 回帰テスト |
 
-## Gitに保存する範囲
+## 公開時の注意
 
-ソース、アイコン、ビルド手順、回帰テスト、検証記録、必要なWebView2 SDKのDLLとライセンスを管理します。
+`data/` には個人設定やログインセッション、ブラウザーのキャッシュが入るため共有しません。生成された EXE、ログ、一時ファイルも Git の管理対象外です。コミット前に `git diff --cached` で対象を確認してください。`data` を削除する必要はありません。
 
-`data/` 全体、ログインセッション、個人設定、生成されたexe、ショートカット、ログ、作業用ファイルは `.gitignore` で除外します。`data` を削除しないでください。SUNOへのログイン状態と登録内容は、このGitリポジトリとは別にローカルで保持されます。
-
-GitHubの公開リポジトリは [edow7777/SunoMini](https://github.com/edow7777/SunoMini) です。ローカルのコミットは `git push origin main` で反映します。コミット前に `git diff --cached` で保存対象を確認してください。
+WebView2 のライセンスは [WebView2-LICENSE.txt](WebView2-LICENSE.txt)、プロジェクトのライセンスは [LICENSE](LICENSE) を参照してください。

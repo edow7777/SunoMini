@@ -3,6 +3,63 @@
   const $ = id => document.getElementById(id);
   let video = $('motion');
   let track = null, lastGood = 0, song = '', image = '', motion = '', lineKey = '';
+  let connectionStatus = 'waiting', displayError = false, pollPending = false, pollTimer;
+  const outgoing = $('outgoing-art'), fadeDuration = 600;
+  let artGeneration = 0, artFade = null, artWaiting = false, artTimeout, artTransitions = 0;
+  function opacity(element) {return Number(getComputedStyle(element).opacity);}
+  function paintArt(context, element, alpha = 1) {
+    const width = element.videoWidth || element.naturalWidth || element.width;
+    const height = element.videoHeight || element.naturalHeight || element.height;
+    if (!width || !height || element.hidden || alpha <= 0) return false;
+    const scale = Math.max(context.canvas.width / width, context.canvas.height / height);
+    context.globalAlpha = alpha;
+    context.drawImage(element, (context.canvas.width - width * scale) / 2, (context.canvas.height - height * scale) / 2, width * scale, height * scale);
+    context.globalAlpha = 1;
+    return true;
+  }
+  function beginArtChange() {
+    // Snapshot only the visible artwork. Cross-origin media may taint this canvas;
+    // it is displayed directly and is never read back, exported or transmitted.
+    const snapshot = document.createElement('canvas');
+    snapshot.width = Math.max(1, outgoing.parentElement.clientWidth);
+    snapshot.height = Math.max(1, outgoing.parentElement.clientHeight);
+    const context = snapshot.getContext('2d');
+    let painted = paintArt(context, $('cover'));
+    if (video.readyState >= 2) painted = paintArt(context, video, opacity(video)) || painted;
+    painted = paintArt(context, outgoing, opacity(outgoing)) || painted;
+    artGeneration++;clearTimeout(artTimeout);artFade?.cancel();artFade = null;
+    outgoing.width = snapshot.width;outgoing.height = snapshot.height;
+    outgoing.getContext('2d').drawImage(snapshot, 0, 0);
+    outgoing.style.opacity = '1';outgoing.hidden = !painted;artWaiting = painted;
+    const generation = artGeneration;
+    // Failed or indefinitely loading artwork must not leave the previous song forever.
+    artTimeout = setTimeout(() => {if(generation === artGeneration) revealArt();}, 4000);
+  }
+  function revealArt() {
+    if (!artWaiting) return;
+    artWaiting = false;clearTimeout(artTimeout);
+    const generation = artGeneration;
+    artTransitions++;
+    artFade = outgoing.animate([{opacity:1},{opacity:0}], {duration:fadeDuration,easing:'ease',fill:'forwards'});
+    void artFade.finished.then(() => {
+      if (generation !== artGeneration) return;
+      outgoing.hidden = true;artFade.cancel();artFade = null;
+    }).catch(() => {}); // A newer track can cancel an in-progress fade.
+  }
+  function connection(status) {
+    connectionStatus = status;
+    const message = displayError ? '表示処理でエラーが発生しました。自動で再試行します。続く場合はCoverを開き直してください。' : ({
+      waiting: '曲情報を待っています。SUNO Mini本体でPlaylist / Albumを読み込んでください。',
+      offline: 'SUNO Mini本体との通信を確認できません。起動を確認してください。接続が戻ると自動で復帰します。',
+      response: '本体からの曲情報を読み取れません。自動で再確認します。'
+    }[status] || '');
+    $('connection-message').textContent = message;
+    $('connection').hidden = !message;
+    $('connection-retry').hidden = !message;
+  }
+  window.addEventListener('error', () => {displayError = true; connection(connectionStatus);});
+  window.addEventListener('unhandledrejection', () => {displayError = true; connection(connectionStatus);});
+  $('connection-retry').onclick = () => {if(pollPending)return;clearTimeout(pollTimer);void poll();};
   let playPending = null, videoGeneration = 0, videoProgressAt = 0, lastVideoTime = -1, videoRecoveries = 0;
   let frameSerial = 0, lastFrameAt = 0, frameRequest = null, resizeProbeAt = 0, resizeFrame = 0, resizeTime = 0, resizeRecoveries = 0;
   video.muted = true; video.defaultMuted = true;
@@ -23,9 +80,17 @@
   }
   function bindVideo() {
     video.muted = true; video.defaultMuted = true;
-    video.onloadeddata = () => {video.hidden = false; startVideo();};
+    video.onloadeddata = () => {
+      video.hidden = false;video.style.opacity = '0';
+      const element = video, generation = videoGeneration;
+      requestAnimationFrame(() => requestAnimationFrame(() => {
+        if (element !== video || generation !== videoGeneration) return;
+        video.style.opacity = '1';revealArt();
+      }));
+      startVideo();
+    };
     video.oncanplay = startVideo;
-    video.onerror = () => {video.hidden = true; video.dataset.state = 'error';};
+    video.onerror = () => {video.hidden = true; video.dataset.state = 'error';if(!$('cover').hidden)revealArt();};
     watchFrames(video);
   }
   function reloadVideo(rebuild = false) {
@@ -42,7 +107,7 @@
       old.removeAttribute('src');old.load();
     }
     video.dataset.state = 'loading'; delete video.dataset.playError;
-    video.pause(); video.hidden = true; video.load(); startVideo();
+    video.pause(); video.hidden = true; video.style.opacity = '0';video.load(); startVideo();
   }
   const time = value => {const s = Math.floor(Math.max(0, Number(value) || 0)); return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, '0')}`;};
   function safeMedia(value) {
@@ -56,13 +121,18 @@
   }
   function updateArt() {
     const nextImage = safeMedia(track.media?.image || track.cover);
+    const nextVideo = safeMedia(track.media?.video);
+    if (image !== nextImage || motion !== nextVideo) beginArtChange();
     if (image !== nextImage) {
       image = nextImage; $('cover').hidden = true;
-      $('cover').onload = () => { $('cover').hidden = false; };
-      $('cover').onerror = () => { $('cover').hidden = true; };
+      const expected = image;
+      $('cover').onload = () => {
+        if ($('cover').currentSrc !== expected) return;
+        $('cover').hidden = false;revealArt();
+      };
+      $('cover').onerror = () => { $('cover').hidden = true;if(!motion || video.error)revealArt(); };
       if (image) $('cover').src = image; else $('cover').removeAttribute('src');
     }
-    const nextVideo = safeMedia(track.media?.video);
     if (motion !== nextVideo) {
       video.onloadedmetadata = null;
       motion = nextVideo; videoRecoveries = 0; video.dataset.recoveries = '0';
@@ -70,6 +140,7 @@
       if (motion) video.src = motion; else video.removeAttribute('src');
       reloadVideo();
     }
+    if (!image && !motion) revealArt();
     if (motion && track.playing) startVideo();
     else video.pause();
   }
@@ -79,7 +150,7 @@
     resizeProbeAt = performance.now() + 1800;resizeFrame = frameSerial;resizeTime = video.currentTime;
     startVideo();
   }
-  window.SunoMiniCover = {layoutChanged, diagnostics: () => ({frames:frameSerial,resizeRecoveries,videoRecoveries,time:video.currentTime,paused:video.paused,lyricsVisible:!$('lyrics').hidden})};
+  window.SunoMiniCover = {layoutChanged, diagnostics: () => ({frames:frameSerial,resizeRecoveries,videoRecoveries,time:video.currentTime,paused:video.paused,lyricsVisible:!$('lyrics').hidden,connection:connectionStatus,displayError,lyricsStatus:track?.media?.lyricsStatus || '',lyricsSource:track?.media?.lyricsSource || '',artTransitions,artWaiting,artFading:!!artFade,artFadeDuration:fadeDuration})};
   window.addEventListener('resize', layoutChanged);
   document.addEventListener('visibilitychange', () => {videoProgressAt = lastFrameAt = performance.now();if(!document.hidden)layoutChanged();startVideo();});
   setInterval(() => {
@@ -102,10 +173,19 @@
     } else if (stalled) video.dataset.state = 'stalled';
   }, 500);
   async function poll() {
+    if(pollPending)return;
+    pollPending = true;
+    let timeout, failure = 'offline';
     try {
-      const response = await fetch('/state', {cache:'no-store',signal:AbortSignal.timeout(2000)});
+      let signal;
+      if(typeof AbortSignal !== 'undefined' && typeof AbortSignal.timeout === 'function') signal = AbortSignal.timeout(2000);
+      else {const controller = new AbortController();signal = controller.signal;timeout = setTimeout(() => controller.abort(), 2000);}
+      const response = await fetch('/state', {cache:'no-store',signal});
       if (!response.ok) throw Error('offline');
+      failure = 'response';
       const state = await response.json();
+      if(!state || typeof state !== 'object' || typeof state.connected !== 'boolean')throw Error('state');
+      failure = 'display';
       $('lyrics').hidden = state.lyricsEnabled === false;
       if (state.connected && state.track) {
         track = state.track; lastGood = performance.now(); $('card').hidden = false;
@@ -114,11 +194,15 @@
         $('state').textContent = track.playing ? 'NOW PLAYING' : 'PAUSED';
         $('queue').textContent = state.index >= 0 ? `${String(state.index + 1).padStart(2,'0')} / ${String(state.count).padStart(2,'0')}` : '';
         updateArt();
-      } else clearIfStale();
-    } catch {clearIfStale();}
-    setTimeout(poll, 350);
+        connection('connected');
+      } else {clearIfStale();connection('waiting');}
+    } catch {
+      if(failure === 'display')displayError = true;
+      clearIfStale();connection(failure);
+    } finally {if(timeout !== undefined)clearTimeout(timeout);pollPending = false;pollTimer = setTimeout(poll, 350);}
   }
   function frame() {
+    try {
     if (track) {
       const position = SunoLyricsTimeline.position(track);
       const lines = track.media?.id === track.id ? track.media.lines || [] : [];
@@ -133,11 +217,23 @@
       }
       const status = track.media?.lyricsStatus || 'loading';
       $('message').textContent = lines.length ? (current.index < 0 ? 'INTRO' : !current.active && position - lines[current.index].end > 3 ? 'INSTRUMENTAL' : '') :
-        status === 'loading' ? '歌詞を読み込み中…' : status === 'login' ? 'SUNOにログインすると歌詞を表示できます' : 'この曲の同期歌詞はありません';
+        ({
+          loading: '歌詞を読み込み中…',
+          refreshing: 'SUNOの認証を更新しています…',
+          login: '本体の「SUNO画面」でログインしてください',
+          auth: 'SUNOの認証を確認できません。本体の「SUNO画面」を確認してください',
+          forbidden: 'SUNO側で歌詞の取得が拒否されました（403）',
+          'rate-limited': 'アクセス制限中です。時間を置いて自動で再取得します',
+          'session-unavailable': '本体のSUNO画面で、この曲の歌詞を一度開いてください',
+          error: '歌詞を取得できませんでした。自動で再試行します',
+          unavailable: 'この曲の同期歌詞はありません'
+        }[status] || '同期歌詞の取得状態を確認してください');
       $('time').textContent = time(position); $('duration').textContent = time(track.duration);
       $('progress').style.width = `${track.duration ? position / track.duration * 100 : 0}%`;
     }
-    requestAnimationFrame(frame);
+      if(displayError && track) {displayError = false;connection(connectionStatus);}
+    } catch {displayError = true;connection(connectionStatus);}
+    finally {requestAnimationFrame(frame);}
   }
   poll(); frame();
 })();

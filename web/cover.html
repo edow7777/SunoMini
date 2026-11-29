@@ -9,8 +9,12 @@
   <script src="/cover.js" defer></script>
 </head>
 <body>
+  <aside id="connection" class="connection" role="status">
+    <p id="connection-message">曲情報を待っています。SUNO Mini本体を起動し、Playlist / Albumを読み込んでください。</p>
+    <button id="connection-retry" type="button" hidden>接続を再確認</button>
+  </aside>
   <article id="card" hidden aria-label="歌詞連動カバー">
-    <div class="art"><img id="cover" alt="曲のカバー" hidden><video id="motion" muted loop playsinline preload="auto" hidden></video></div>
+    <div class="art"><img id="cover" alt="曲のカバー" hidden><video id="motion" muted loop playsinline preload="auto" hidden></video><canvas id="outgoing-art" aria-hidden="true" hidden></canvas></div>
     <div class="shade"></div>
     <header><span class="logo"><i></i>SUNO MINI</span><span id="state">NOW PLAYING</span></header>
     <div class="content">

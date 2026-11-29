@@ -14,12 +14,18 @@ using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
+[assembly: System.Reflection.AssemblyVersion(Program.ReleaseVersion + ".0")]
+[assembly: System.Reflection.AssemblyFileVersion(Program.ReleaseVersion + ".0")]
+[assembly: System.Reflection.AssemblyProduct("SunoMini")]
+
 public class PlaylistEntry {
     public string Name { get; set; }
     public string Url { get; set; }
     public override string ToString() { return Name; }
 }
 public class Track {
+    public bool enabled { get; set; }
+    public Track() { enabled = true; }
     public string id { get; set; }
     public string title { get; set; }
     public string artist { get; set; }
@@ -33,12 +39,180 @@ public class LyricWord { public string text {get;set;} public double start {get;
 public class LyricLine { public string text {get;set;} public double start {get;set;} public double end {get;set;} public LyricWord[] words {get;set;} }
 public class TrackMedia {
     public string id {get;set;} public string video {get;set;} public string image {get;set;}
-    public string coverStatus {get;set;} public string lyricsStatus {get;set;} public LyricLine[] lines {get;set;}
+    public string coverStatus {get;set;} public string lyricsStatus {get;set;} public int lyricsHttpStatus {get;set;} public LyricLine[] lines {get;set;}
+    public string lyricsSource {get;set;}
+    public string authSource {get;set;}
+    public bool authLibraryExposed {get;set;} public bool authAccessorAvailable {get;set;}
+}
+public enum LyricsObserverStage { AwaitingResponse, ResponseReceived, UnsupportedRoute, HttpFailure, BridgeUnavailable, ReadingContent, EmptyContent, OversizedContent, UnsupportedPayload, ContentReadFailed, DocumentChanged, BridgeRejected, Accepted, BridgeCallFailed }
+public sealed class LyricsObserverMetrics {
+    public int responses {get;set;} public int lastHttpStatus {get;set;}
+    public bool knownRoute {get;set;} public bool bridgeAvailable {get;set;}
+    public int alignedLyricRows {get;set;} public int alignedWordRows {get;set;}
+    internal LyricsObserverStage Stage=LyricsObserverStage.AwaitingResponse;
+    public string stage {get{return Stage.ToString();}}
+}
+// Response metadata only: no URLs, IDs, headers, body, or exception text leave this ledger.
+public sealed class LyricsObservationLog {
+    sealed class UnknownRoute {
+        public string host,pathTemplate;public int httpStatus,count;public string[] lastIds;
+    }
+    readonly object gate=new object();
+    readonly Dictionary<string,LyricsObserverMetrics> songs=new Dictionary<string,LyricsObserverMetrics>();
+    readonly Queue<string> order=new Queue<string>();
+    readonly Dictionary<string,UnknownRoute> unknownRoutes=new Dictionary<string,UnknownRoute>();
+    readonly Queue<string> unknownOrder=new Queue<string>();
+    int webResponses,apiResponses,otherLyrics,documents;
+    public int CachedSongCount {get{lock(gate)return songs.Count;}}
+    static string SafeHost(string host) {
+        if(host=="suno.com")return host;
+        // Only fixed environment labels survive; arbitrary subdomain text is never exported.
+        return System.Text.RegularExpressions.Regex.IsMatch(host,@"^studio-api(?:[-.](?:prod|production|dev|staging|test))*\.suno\.com$")?host:"studio-api-{host}.suno.com";
+    }
+    static string PathTemplate(Uri uri) {
+        var literals=new HashSet<string>{"a","api","gen","song","songs","clip","clips","lyrics","lyric","aligned_lyrics","aligned_words","timing","timings","timestamps","alignment","status","sync"};
+        var parts=new List<string>();int count=0;
+        foreach(string part in uri.AbsolutePath.Split('/')) {
+            if(part.Length==0)continue;
+            if(count++==16){parts.Add("{rest}");break;}
+            Guid id;
+            parts.Add(Guid.TryParse(part,out id)?"{id}":literals.Contains(part)||System.Text.RegularExpressions.Regex.IsMatch(part,@"^v\d{1,2}$")?part:"{segment}");
+        }
+        return "/"+String.Join("/",parts)+"/";
+    }
+    static Uri ApiUri(string value) {
+        Uri uri;
+        return Uri.TryCreate(value,UriKind.Absolute,out uri)&&uri.Scheme=="https"&&uri.IsDefaultPort&&uri.UserInfo==""&&
+            ((uri.Host=="suno.com"&&uri.AbsolutePath.StartsWith("/a/api/",StringComparison.Ordinal))||
+            (uri.Host.StartsWith("studio-api",StringComparison.OrdinalIgnoreCase)&&uri.Host.EndsWith(".suno.com",StringComparison.OrdinalIgnoreCase)))?uri:null;
+    }
+    public LyricsObserverMetrics Observe(string url,int code) {
+      lock(gate) {
+        webResponses=Math.Min(999999,webResponses+1);
+        Uri uri=ApiUri(url);if(uri==null)return null;
+        apiResponses=Math.Min(999999,apiResponses+1);
+        string id=LyricsResponse.SongId(url);bool known=id!=null;
+        if(!known) {
+            if(uri.AbsolutePath.IndexOf("lyric",StringComparison.OrdinalIgnoreCase)<0)return null;
+            otherLyrics=Math.Min(999999,otherLyrics+1);
+            var ids=new List<string>();
+            foreach(string part in uri.AbsolutePath.Split('/')) {Guid value;if(part.Length==36&&Guid.TryParse(part,out value)&&ids.Count<8)ids.Add(value.ToString());}
+            string host=SafeHost(uri.Host),template=PathTemplate(uri);int http=code>=0&&code<=599?code:0;
+            string key=host+template+" "+http;UnknownRoute route;
+            if(!unknownRoutes.TryGetValue(key,out route)) {
+                route=new UnknownRoute{host=host,pathTemplate=template,httpStatus=http};unknownRoutes[key]=route;unknownOrder.Enqueue(key);
+                while(unknownOrder.Count>16)unknownRoutes.Remove(unknownOrder.Dequeue());
+            }
+            route.count=Math.Min(999999,route.count+1);route.lastIds=ids.ToArray();
+            if(ids.Count>0)id=ids[0];
+            if(id==null)return null;
+        }
+        LyricsObserverMetrics previous;
+        bool exists=songs.TryGetValue(id,out previous);
+        LyricsObserverMetrics record=new LyricsObserverMetrics();
+        if(!exists) {
+            order.Enqueue(id);
+            songs[id]=record;
+            while(order.Count>24)songs.Remove(order.Dequeue());
+        }
+        else songs[id]=record;
+        record.responses=Math.Min(999999,(exists?previous.responses:0)+1);record.lastHttpStatus=code>=0&&code<=599?code:0;
+        record.knownRoute=known;record.Stage=known?LyricsObserverStage.ResponseReceived:LyricsObserverStage.UnsupportedRoute;
+        return record;
+      }
+    }
+    public object Snapshot(string id) {return Snapshot(id,"current");}
+    public object Snapshot(string id,string context) {
+      lock(gate) {
+        LyricsObserverMetrics record;Guid value;
+        bool valid=Guid.TryParse(id,out value);
+        if(!valid||!songs.TryGetValue(value.ToString(),out record))record=new LyricsObserverMetrics();
+        string normalized=valid?value.ToString():null;
+        var routes=unknownOrder.Select(key=>unknownRoutes[key]).Select(route=>new {
+            host=route.host,pathTemplate=route.pathTemplate,httpStatus=route.httpStatus,count=route.count,
+            matchesCurrentSong=valid&&route.lastIds.Length>0?(bool?)route.lastIds.Contains(normalized):null
+        }).ToArray();
+        return new {webResponseCount=webResponses,apiResponseCount=apiResponses,otherLyricRouteCount=otherLyrics,documentCount=documents,
+            songContext=!valid?"none":context=="last-observed"?"last-observed":"current",unknownRoutes=routes,
+            currentSong=new {responses=record.responses,lastHttpStatus=record.lastHttpStatus,knownRoute=record.knownRoute,bridgeAvailable=record.bridgeAvailable,
+                alignedLyricRows=record.alignedLyricRows,alignedWordRows=record.alignedWordRows,stage=record.stage}};
+      }
+    }
+    public void BeginDocument(){lock(gate){songs.Clear();order.Clear();documents=Math.Min(999999,documents+1);}}
+    public void Reset(){lock(gate){songs.Clear();order.Clear();unknownRoutes.Clear();unknownOrder.Clear();webResponses=apiResponses=otherLyrics=documents=0;}}
+}
+// A response-only compatibility bridge. Never inspect request headers or export
+// the raw response: only measured lyric text/times cross into the SUNO document.
+public static class LyricsResponse {
+    public static string SongId(string value) {
+        Uri uri; Guid id;
+        if(!Uri.TryCreate(value,UriKind.Absolute,out uri)||uri.Scheme!="https"||!uri.IsDefaultPort||uri.UserInfo!="")return null;
+        string path=uri.AbsolutePath;
+        if(uri.Host=="suno.com"&&path.StartsWith("/a/api/",StringComparison.Ordinal))path=path.Substring(2);
+        else if(uri.Host!="studio-api-prod.suno.com")return null;
+        string[] p=path.TrimEnd('/').Split('/');
+        if((p.Length!=5&&p.Length!=6)||p[1]!="api"||p[2]!="gen"||p[4]!="aligned_lyrics"||(p.Length==6&&p[5]!="v2")||p[3].Length!=36||!Guid.TryParse(p[3],out id))return null;
+        return id.ToString();
+    }
+    static object[] Rows(object value) {return value as object[]??new object[0];}
+    static Dictionary<string,object> Row(object value) {return value as Dictionary<string,object>;}
+    static object Value(Dictionary<string,object> row,string key) {object result;return row!=null&&row.TryGetValue(key,out result)?result:null;}
+    static string Text(object value,int limit) {string s=value as string;return s==null?null:s.Substring(0,Math.Min(s.Length,limit));}
+    static bool Number(object value,out double result) {
+        result=0;if(!(value is double||value is int||value is long||value is decimal))return false;
+        result=Convert.ToDouble(value);return !Double.IsNaN(result)&&!Double.IsInfinity(result);
+    }
+    static Dictionary<string,object> Timed(object value,string textKey,int limit) {
+        var row=Row(value);double start,end;string text=Text(Value(row,textKey),limit);
+        if(text==null||!Number(Value(row,"start_s"),out start)||!Number(Value(row,"end_s"),out end)||start<0||end<=start||end>86400)return null;
+        return new Dictionary<string,object>{{textKey,text},{"start_s",start},{"end_s",end}};
+    }
+    public static Dictionary<string,object> Payload(string body,string id) {
+        if(body==null||body.Length>2000000)return null;
+        Dictionary<string,object> data;
+        try {data=Row(new JavaScriptSerializer{MaxJsonLength=2000000}.DeserializeObject(body));}catch{return null;}
+        if(data==null)return null;
+        foreach(string key in new[]{"clip_id","song_id"}) {
+            object value=Value(data,key);
+            if(value!=null&&!String.Equals(value as string,id,StringComparison.OrdinalIgnoreCase))return null;
+        }
+        var safe=new Dictionary<string,object>();
+        if(Value(data,"aligned_lyrics") is object[]) {
+            var lines=new List<object>();
+            foreach(object value in Rows(Value(data,"aligned_lyrics")).Take(2000)) {
+                var line=Timed(value,"text",500);if(line==null)continue;
+                var words=new List<object>();
+                foreach(object word in Rows(Value(Row(value),"words")).Take(300)) {var w=Timed(word,"text",200);if(w!=null)words.Add(w);}
+                line["words"]=words;lines.Add(line);
+            }
+            safe["aligned_lyrics"]=lines;
+        }
+        if(Value(data,"aligned_words") is object[]) {
+            var words=new List<object>();
+            foreach(object value in Rows(Value(data,"aligned_words")).Take(10000)) {
+                var word=Timed(value,"word",200);if(word==null)continue;
+                if(Object.Equals(Value(Row(value),"success"),false))word["success"]=false;
+                words.Add(word);
+            }
+            safe["aligned_words"]=words;
+        }
+        return safe.Count==0?null:safe;
+    }
+}
+public class PlaybackDiagnostics {
+    public bool audioPresent {get;set;} public bool audioPaused {get;set;}
+    public bool audioHasSource {get;set;} public bool currentIdPresent {get;set;}
+    public bool requestedTriggerAvailable {get;set;} public bool requestedPending {get;set;}
+    public bool lastStartTriggerFound {get;set;}
+    public int audioReadyState {get;set;} public int audioNetworkState {get;set;}
+    public int audioErrorCode {get;set;} public int expected {get;set;} public int queueCount {get;set;}
 }
 public class Snapshot {
+    public string queueToken { get; set; }
     public string playlistUrl {get;set;}
     public string playlistTitle { get; set; }
     public int expected { get; set; }
+    public int playableCount { get; set; }
     public Track[] tracks { get; set; }
     public bool ready { get; set; }
     public string error { get; set; }
@@ -49,6 +223,7 @@ public class Snapshot {
     public bool canNext { get; set; }
     public bool managed { get; set; }
     public Track track { get; set; }
+    public PlaybackDiagnostics playbackDiagnostics { get; set; }
 }
 public class SavedSettings {
     public List<PlaylistEntry> playlists { get; set; }
@@ -58,11 +233,29 @@ public class SavedSettings {
     public string repeatMode { get; set; }
     public bool shuffle { get; set; }
     public bool lyricsEnabled { get; set; }
+    public List<VolumePreset> volumePresets {get;set;}
+    public bool coverDocked {get;set;}
+    public bool coverControlsCollapsed {get;set;}
+    public bool lightTheme {get;set;}
+    public void NormalizeVolume() {
+        volume=VolumeControls.Normalize(volume);
+        if(volumePresets==null)volumePresets=new List<VolumePreset>();
+        while(volumePresets.Count<3)volumePresets.Add(new VolumePreset{name="プリセット "+(volumePresets.Count+1),volume=volume,configured=false});
+        if(volumePresets.Count>3)volumePresets=volumePresets.Take(3).ToList();
+        for(int i=0;i<3;i++) {
+            if(volumePresets[i]==null)volumePresets[i]=new VolumePreset{name="プリセット "+(i+1),volume=volume};
+            VolumePreset preset=volumePresets[i];preset.volume=VolumeControls.Normalize(preset.volume);
+            preset.name=String.IsNullOrWhiteSpace(preset.name)?"プリセット "+(i+1):preset.name.Trim();
+            if(preset.name.Length>24)preset.name=preset.name.Substring(0,24);
+        }
+    }
     public SavedSettings() { playlists = new List<PlaylistEntry>(); volume = 0.5; repeat = true; lyricsEnabled = true; }
     public void NormalizeModes() { if(repeatMode!="off"&&repeatMode!="all"&&repeatMode!="one") repeatMode=repeat?"all":"off";repeat=repeatMode!="off"; }
 }
 
 static class Program {
+    internal const string ReleaseVersion = "0.7.9";
+
     [STAThread]
     static void Main(string[] args) {
         bool created;
@@ -77,37 +270,53 @@ static class Program {
 }
 
 public class PlayerForm : Form {
-    const string DefaultUrl = "https://suno.com/playlist/2d25e0a1-e4e0-44ec-804a-568f0fdb409b";
+    const string VerificationPlaylistUrl = "https://suno.com/playlist/2d25e0a1-e4e0-44ec-804a-568f0fdb409b";
     const string ObsUrl = "http://127.0.0.1:9865/overlay";
+    public const string CoverObsUrl = "http://127.0.0.1:9865/cover";
     readonly string root = AppDomain.CurrentDomain.BaseDirectory;
     readonly string data;
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 2000000 };
-    readonly Color background = Skin.Background;
-    readonly Color panel = Skin.Surface;
-    readonly Color muted = Skin.Muted;
-    readonly Color mint = Skin.Accent;
+    readonly LyricsObservationLog lyricsObservation=new LyricsObservationLog();
+    Color background {get{return Skin.Background;}}
+    Color panel {get{return Skin.Surface;}}
+    Color muted {get{return Skin.Muted;}}
+    Color mint {get{return Skin.Accent;}}
     readonly PlaylistPicker playlists = new PlaylistPicker();
     readonly ModernButton add = new ModernButton(), remove = new ModernButton(), showSuno = new ModernButton(), reload = new ModernButton();
-    readonly ModernButton previous = new ModernButton(), play = new ModernButton(), next = new ModernButton(), compact = new ModernButton();
+    readonly ModernButton previous = new ModernButton(), play = new ModernButton(), next = new ModernButton(), compact = new ModernButton(), stop = new ModernButton();
     readonly ModernButton minimize = new ModernButton(), close = new ModernButton();
+    readonly ModernButton theme = new ModernButton();
     readonly Label status = new Label(), title = new Label(), artist = new Label(), time = new Label(), caption = new Label();
     readonly ModernCover cover = new ModernCover();
-    readonly ModernSlider seek = new ModernSlider(), volume = new ModernSlider();
+    readonly ModernSlider seek = new ModernSlider();
+    readonly VolumeControls volumeControls=new VolumeControls();
+    readonly ModernButton dockCover=new ModernButton();
+    readonly Panel coverHost=new Panel();
+    readonly System.Windows.Forms.Timer volumeSaveTimer=new System.Windows.Forms.Timer{Interval=300};
+    bool coverDocked,dockChanging,compactBeforeDock;
+    Size playerSizeBeforeDock=new Size(500,894);
+    double dockPlayerFraction=500.0/956.0;
+    int PlayerWidth {get {return coverDocked?Math.Max(480,Math.Min(ClientSize.Width-384,(int)Math.Round((ClientSize.Width-24)*dockPlayerFraction))):ClientSize.Width;}}
     readonly ModernButton repeat = new ModernButton(), shuffle = new ModernButton();
     readonly ModernToggle onTop = new ModernToggle();
     readonly Label modeLabel = new Label();
     readonly ModernTrackList tracks = new ModernTrackList();
+    int PlayableCount {get{return current==null||current.tracks==null?0:current.tracks.Count(t=>t.enabled);}}
     readonly Label obsLabel = new Label(), queueLabel = new Label();
     readonly ModernButton copyObs = new ModernButton();
     readonly ModernButton showCover = new ModernButton();
     readonly ToolTip tips = new ToolTip();
     readonly System.Windows.Forms.Timer timer = new System.Windows.Forms.Timer();
-    readonly Form site = new Form();
+    readonly Panel site = new Panel();
+    readonly ModernButton playerTab = new ModernButton(), sunoTab = new ModernButton();
+    readonly List<Control> playerPageControls = new List<Control>();
+    bool sunoTabSelected;
+    bool mediaActivated,bootstrapOwnsTab;
+    int tabChoiceVersion,bootstrapChoiceVersion,bootstrapDocumentVersion,bootstrapNavigationVersion;
     readonly WebView2 web = new WebView2();
     SavedSettings settings;
     Snapshot current;
     bool initialized, polling, switching, saving, seeking, compactMode, closing;
-    bool mediaActivated, hideAfterPlayback;
     int navigationVersion;
     int documentVersion;
     ulong activeNavigationId;
@@ -118,9 +327,12 @@ public class PlayerForm : Form {
     readonly Queue<string> coverOrder=new Queue<string>();
     string lastCover = "", trackSignature = "";
     volatile string publicState = "{\"connected\":false,\"track\":null}";
+    volatile string lastObservedSongId;
     TcpListener listener;
     string qaDirectory;
     bool verifyCover;
+    bool verifyCoverFade;
+    bool verifyWindow;
     bool verifyLibrary;
     bool verifyPicker;
     bool verifyModes;
@@ -133,6 +345,8 @@ public class PlayerForm : Form {
         for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--verify") qaDirectory = args[i + 1];
         for (int i = 0; i < args.Length - 1; i++) {
             if (args[i] == "--verify-cover") {qaDirectory=args[i+1];verifyCover=true;}
+            if (args[i] == "--verify-cover-fade") {qaDirectory=args[i+1];verifyCoverFade=true;}
+            if (args[i] == "--verify-window") {qaDirectory=args[i+1];verifyWindow=true;}
             if (args[i] == "--verify-library") {qaDirectory=args[i+1];verifyLibrary=true;}
             if (args[i] == "--verify-picker") {qaDirectory=args[i+1];verifyPicker=true;}
             if (args[i] == "--verify-modes") {qaDirectory=args[i+1];verifyModes=true;}
@@ -140,32 +354,42 @@ public class PlayerForm : Form {
         }
         settingsDirectory=verifyLibrary?Path.Combine(qaDirectory,"library-settings"):verifyModes?Path.Combine(qaDirectory,"mode-settings"):data;
         Directory.CreateDirectory(settingsDirectory);
-        Text = "SUNO Mini — Playlist Player";
+        Text = "SUNO Mini v" + Program.ReleaseVersion + " — Playlist / Album Player";
         Icon = System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         FormBorderStyle=FormBorderStyle.None;
-        ClientSize = new Size(500, 752); MinimumSize = new Size(480, 430);
+        ClientSize = new Size(500, 894); MinimumSize = new Size(480, 788);
         SetStyle(ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.ResizeRedraw,true);
         StartPosition = FormStartPosition.CenterScreen;
         Font = new Font("Yu Gothic UI", 9F);
         BackColor = background; ForeColor = Skin.Ink;
         settings = LoadSettings();
+        Skin.SetTheme(settings.lightTheme);
         SetupButton(compact, "小さくする", 0,0,32,30); compact.Glyph="compact";
-        compact.Click += delegate { compactMode = !compactMode; compact.Text = compactMode ? "曲一覧を開く" : "小さくする"; compact.Glyph=compactMode?"expand":"compact"; tips.SetToolTip(compact,compact.Text); ClientSize = new Size(ClientSize.Width, compactMode ? 430 : 752); LayoutControls(); };
+        compact.Click += delegate {
+            if(coverDocked)return;
+            compactMode=!compactMode;UpdateCompactButton();
+            MinimumSize=new Size(480,compactMode?604:788);
+            ClientSize=new Size(ClientSize.Width,compactMode?604:894);FitToWorkArea();LayoutControls();
+        };
+        SetupButton(dockCover,"Cover合体",0,0,84,30);dockCover.Font=new Font("Yu Gothic UI",8F);
+        dockCover.Click+=async delegate{await ToggleCoverDock();};
+        coverHost.BackColor=background;coverHost.Visible=false;Controls.Add(coverHost);
         SetupButton(minimize,"最小化",0,0,32,30); minimize.Glyph="minimize"; minimize.Click+=delegate{WindowState=FormWindowState.Minimized;};
         SetupButton(close,"終了",0,0,32,30); close.Glyph="close"; close.Click+=delegate{Close();};
+        SetupButton(theme,"白ベースに切り替え",0,0,32,30);theme.Click+=delegate{ToggleTheme();};
         playlists.BackColor=panel; playlists.ForeColor=ForeColor;
         foreach (PlaylistEntry entry in settings.playlists) playlists.Items.Add(entry);
         Controls.Add(playlists);
-        SetupButton(add,"URL登録",0,0,78,40); add.AccessibleName="URLからプレイリストを登録";
+        SetupButton(add,"URL登録",0,0,78,40); add.AccessibleName="URLからPlaylist / Albumを登録";
         add.Click += async delegate { await AddPlaylist(); };
-        SetupButton(remove,"削除",0,0,58,40); remove.AccessibleName="選択中のプレイリストを登録から削除";
+        SetupButton(remove,"削除",0,0,58,40); remove.AccessibleName="選択中のPlaylist / Albumを登録から削除";
         remove.Click+=async delegate {await RemoveSelectedPlaylist(true);};
         SetupLabel(status,"準備中…",muted,9);
         cover.SizeMode=PictureBoxSizeMode.Zoom; cover.BackColor=panel; Controls.Add(cover);
         cover.Cursor=Cursors.Hand; cover.AccessibleName="歌詞カバーを開く"; tips.SetToolTip(cover,"クリックして動くカバーと同期歌詞を開く");
         cover.Click+=async delegate {await OpenCover();};
         SetupLabel(caption,"PLAYLIST RADIO",mint,8);
-        SetupLabel(title,"プレイリストを読み込み中",ForeColor,18); title.Font=new Font("Yu Gothic UI",18,FontStyle.Bold); title.AutoEllipsis=true;
+        SetupLabel(title,"Playlist / Albumを読み込み中",ForeColor,18); title.Font=new Font("Yu Gothic UI",18,FontStyle.Bold); title.AutoEllipsis=true;
         SetupLabel(artist,"SUNO",muted,10);
         SetupLabel(time,"0:00  /  0:00",muted,9);
         seek.Maximum=1000; seek.BackColor=background; seek.AccessibleName="再生位置"; Controls.Add(seek);
@@ -178,6 +402,8 @@ public class PlayerForm : Form {
         previous.Click += async delegate { await Run("move(-1)"); };
         next.Click += async delegate { await Run("move(1)"); };
         play.Click += async delegate { await Run("toggle()"); };
+        SetupButton(stop,"停止して曲の先頭へ",0,0,42,42);stop.Glyph="stop";stop.Visible=false;stop.Enabled=false;
+        stop.Click+=async delegate{await Run("stop()");await Poll();};
         SetupButton(shuffle,"ランダム",0,0,40,42);shuffle.Glyph="shuffle";
         SetupButton(repeat,"リピート",0,0,40,42);
         SetupLabel(modeLabel,"",muted,8);
@@ -185,36 +411,88 @@ public class PlayerForm : Form {
         repeat.Click+=async delegate {await CycleRepeat();};
         RefreshModeControls();
         onTop.Text="最前面"; onTop.BackColor=background; onTop.ForeColor=muted; Controls.Add(onTop); onTop.CheckedChanged += delegate { TopMost=onTop.Checked; };
-        volume.Minimum=0; volume.Maximum=100; volume.Value=(int)(Math.Max(0,Math.Min(1,settings.volume))*100); volume.BackColor=background; volume.AccessibleName="音量"; Controls.Add(volume);
-        volume.Scroll += async delegate { settings.volume=volume.Value/100.0;settingsVersion++;Save();await Run("configure("+PlaybackOptions()+")"); };
-        Label volumeLabel=new Label{Text="音量",ForeColor=muted,BackColor=Color.Transparent,Tag="volumeLabel"}; Controls.Add(volumeLabel);
+        Controls.Add(volumeControls);BindVolumeControls(volumeControls);
+        volumeSaveTimer.Tick+=delegate{volumeSaveTimer.Stop();Save();};
+        RefreshVolumeControls();
         SetupLabel(queueLabel,"プレイリスト",muted,9);
-        tracks.BackColor=background; tracks.ForeColor=ForeColor; tracks.ItemHeight=40; tracks.AccessibleName="登録プレイリストの曲一覧"; Controls.Add(tracks);
+        tracks.BackColor=background; tracks.ForeColor=ForeColor; tracks.ItemHeight=40; tracks.AccessibleName="Playlist / Albumの曲一覧"; tracks.AccessibleDescription="目マークまたはSpaceで選択曲の一時ON/OFF。EnterでON曲を再生。"; tips.SetToolTip(tracks,"目マーク: このキューだけ一時ON/OFF · Spaceでも切替 · Enterで再生"); Controls.Add(tracks);
         tracks.DrawItem += DrawTrack;
-        tracks.DoubleClick += async delegate { if(tracks.SelectedIndex>=0) await Run("start("+tracks.SelectedIndex+")"); };
-        tracks.KeyDown += async (sender,eventArgs) => { if(eventArgs.KeyCode==Keys.Enter && tracks.SelectedIndex>=0) { eventArgs.Handled=true; await Run("start("+tracks.SelectedIndex+")"); } };
-        SetupButton(showSuno,"SUNO画面",0,0,98,30); showSuno.Click += delegate { hideAfterPlayback=false; site.Show(); site.WindowState=FormWindowState.Normal; site.Activate(); };
+        tracks.VisibilityRequested += async index => { await ToggleTrack(index); };
+        tracks.DoubleClick += async delegate { await PlaySelectedTrack(); };
+        tracks.KeyDown += async (sender,eventArgs) => { if(eventArgs.KeyCode==Keys.Space && tracks.SelectedIndex>=0) {eventArgs.Handled=true;eventArgs.SuppressKeyPress=true;await ToggleTrack(tracks.SelectedIndex);return;} if(eventArgs.KeyCode==Keys.Enter && tracks.SelectedIndex>=0) { eventArgs.Handled=true; eventArgs.SuppressKeyPress=true; await PlaySelectedTrack(); } };
+        SetupButton(showSuno,"SUNO画面",0,0,98,30); showSuno.Click += delegate { ShowSunoForLogin(); };
         SetupButton(reload,"リストを更新",0,0,102,30); reload.Click += async delegate { await NavigateSelected(); };
-        SetupLabel(obsLabel,"STREAM OVERLAY   /   640 × 160",muted,8);
-        SetupButton(copyObs,"OBSのURLをコピー",0,0,151,30); copyObs.Click += delegate { Clipboard.SetText(ObsUrl); status.Text="OBS URLをコピーしました。幅640 × 高さ160で設定できます。"; };
+        SetupLabel(obsLabel,"OBS出力：正方形カバー / 横長",muted,8);
+        SetupButton(copyObs,"OBS URLを選ぶ",0,0,151,30);
+        ContextMenuStrip obsOutputs=new ContextMenuStrip();
+        ToolStripMenuItem squareOutput=new ToolStripMenuItem("正方形 Cover＋歌詞（640 × 640）") {Tag=CoverObsUrl};
+        ToolStripMenuItem wideOutput=new ToolStripMenuItem("横長 Overlay（640 × 160）") {Tag=ObsUrl};
+        squareOutput.ToolTipText=CoverObsUrl;wideOutput.ToolTipText=ObsUrl;
+        squareOutput.Click+=delegate {Clipboard.SetText((string)squareOutput.Tag);status.Text="正方形Cover＋歌詞のURLをコピーしました。OBSの幅640 × 高さ640で設定してください。";};
+        wideOutput.Click+=delegate {Clipboard.SetText((string)wideOutput.Tag);status.Text="横長OverlayのURLをコピーしました。OBSの幅640 × 高さ160で設定してください。";};
+        obsOutputs.Items.Add(squareOutput);obsOutputs.Items.Add(wideOutput);copyObs.ContextMenuStrip=obsOutputs;
+        copyObs.Click+=delegate {obsOutputs.Show(copyObs,new Point(0,copyObs.Height));};
+        copyObs.AccessibleDescription="正方形Cover＋歌詞と横長Overlayを選んでOBS URLをコピー";
+        tips.SetToolTip(copyObs,"Cover＋歌詞は正方形640×640。曲名だけの横長Overlayは640×160。選んでURLをコピーします。");
         SetupButton(showCover,"歌詞カバー",0,0,86,30); showCover.Click+=async delegate {await OpenCover();};
         playlists.SelectedIndexChanged += async delegate { if(!saving && initialized) await NavigateSelected(); };
         int selected=settings.playlists.FindIndex(p=>p.Url==settings.selected); playlists.SelectedIndex=selected<0?(playlists.Items.Count>0?0:-1):selected;
         if(playlists.Items.Count==0) ShowEmptyLibrary();
-        site.Text="SUNO Mini — 再生用SUNO画面"; site.ClientSize=new Size(1120,760); site.StartPosition=FormStartPosition.CenterScreen; site.ShowInTaskbar=false;
-        site.Icon = Icon;
+        // Embed the playback WebView once. Tab changes only toggle page visibility.
+        foreach(Control control in Controls) {
+            if(control!=onTop&&control!=theme&&control!=minimize&&control!=close)playerPageControls.Add(control);
+        }
+        site.AccessibleName="SUNO画面";site.BackColor=background;site.Visible=false;Controls.Add(site);
         site.Controls.Add(web); web.Dock=DockStyle.Fill;
-        site.FormClosing += delegate(object sender,FormClosingEventArgs e) { if(!closing) { e.Cancel=true; site.Hide(); } };
+        SetupButton(playerTab,"プレイヤー",0,0,130,32);playerTab.Click+=delegate{SelectMainTab(false);};
+        SetupButton(sunoTab,"SUNO画面",0,0,130,32);sunoTab.Click+=delegate{SelectMainTab(true);};
         timer.Interval=700; timer.Tick += async delegate { await Poll(); };
         Resize += delegate { LayoutControls(); };
         Shown += async delegate {
-            try { StartServer(); await Initialize(); if(verifyModes) await VerifyModes(); else if(verifyPicker) await VerifyPicker(); else if(verifyLibrary) await VerifyLibrary(); else if(verifyCover) await VerifyCover(); else if(qaDirectory!=null) await Verify(); if(restorePath!=null) await RestorePlayback(); }
+            try { StartServer(); await Initialize(); if(verifyWindow) await VerifyWindow(); else if(verifyModes) await VerifyModes(); else if(verifyPicker) await VerifyPicker(); else if(verifyLibrary) await VerifyLibrary(); else if(verifyCover) await VerifyCover(); else if(qaDirectory!=null&&!verifyCoverFade) await Verify(); if(restorePath!=null) await RestorePlayback(); if(settings.coverDocked&&!coverDocked) await ToggleCoverDock(); if(verifyCoverFade) await VerifyCoverFade(); }
             catch(Exception error) { status.Text="起動できません: "+error.Message; WriteCheck(new {ok=false,error=error.Message}); }
         };
-        FormClosing += delegate { closing=true; timer.Stop(); Save(); if(listener!=null) listener.Stop(); if(coverWindow!=null) coverWindow.Dispose(); web.Dispose(); site.Dispose(); };
-        LayoutControls();
+        FormClosing += delegate { closing=true; timer.Stop(); volumeSaveTimer.Stop();volumeSaveTimer.Dispose();Save(); if(listener!=null) listener.Stop(); if(coverWindow!=null) coverWindow.Dispose(); web.Dispose(); site.Dispose(); };
+        LayoutControls();ApplyTheme();
     }
 
+    void SelectMainTab(bool showSuno) {
+        // Explicit choices, including selecting the already visible tab, take ownership.
+        tabChoiceVersion++;bootstrapOwnsTab=false;
+        SetMainTabVisible(showSuno);
+    }
+    void SetMainTabVisible(bool showSuno) {
+        sunoTabSelected=showSuno;
+        LayoutControls();
+        if(showSuno&&Visible)web.Focus();
+    }
+    void ResetPlaybackBootstrap() {mediaActivated=false;bootstrapOwnsTab=false;}
+    void BeginPlaybackBootstrap() {
+        if(mediaActivated||sunoTabSelected)return;
+        bootstrapOwnsTab=true;bootstrapChoiceVersion=tabChoiceVersion;
+        bootstrapDocumentVersion=documentVersion;bootstrapNavigationVersion=navigationVersion;
+        SetMainTabVisible(true);
+    }
+    void ObservePlaybackActivation(Snapshot snapshot) {
+        if(bootstrapOwnsTab&&(bootstrapDocumentVersion!=documentVersion||bootstrapNavigationVersion!=navigationVersion)) {
+            bootstrapOwnsTab=false;return;
+        }
+        if(snapshot==null||snapshot.track==null||!snapshot.track.playing||snapshot.track.position<=0.3||snapshot.track.duration<=0)return;
+        mediaActivated=true;
+        bool restorePlayer=bootstrapOwnsTab&&bootstrapChoiceVersion==tabChoiceVersion&&sunoTabSelected;
+        bootstrapOwnsTab=false;
+        if(restorePlayer)SetMainTabVisible(false);
+    }
+    void ToggleTheme(){settings.lightTheme=!settings.lightTheme;ApplyTheme();Save();}
+    void ApplyTheme() {
+        Skin.SetTheme(settings.lightTheme);Skin.ApplyTheme(this);
+        theme.Glyph=Skin.IsLight?"moon":"sun";
+        theme.AccessibleName=Skin.IsLight?"ナイトモードに切り替え":"白ベースに切り替え";
+        tips.SetToolTip(theme,theme.AccessibleName);
+        if(coverWindow!=null&&!coverWindow.IsDisposed)coverWindow.ApplyTheme();
+        web.DefaultBackgroundColor=background;
+        RefreshModeControls();RefreshVolumeControls();
+    }
     void SetupButton(Button button,string text,int x,int y,int width,int height) { button.Text=text; button.AccessibleName=text; button.Bounds=new Rectangle(x,y,width,height); button.FlatStyle=FlatStyle.Flat; button.FlatAppearance.BorderSize=0; button.BackColor=panel; button.ForeColor=ForeColor; button.Cursor=Cursors.Hand; tips.SetToolTip(button,text); Controls.Add(button); }
     void SetupLabel(Label label,string text,Color color,float size) { label.Text=text; label.ForeColor=color; label.BackColor=Color.Transparent; label.Font=new Font("Yu Gothic UI",size); Controls.Add(label); }
     string PlaybackOptions() {return json.Serialize(new {repeatMode=settings.repeatMode,shuffle=settings.shuffle,volume=settings.volume});}
@@ -226,42 +504,68 @@ public class PlayerForm : Form {
     Task CycleRepeat() {return SetPlaybackModes(settings.shuffle,settings.repeatMode=="off"?"all":settings.repeatMode=="all"?"one":"off");}
     void ToggleLyrics() {settings.lyricsEnabled=!settings.lyricsEnabled;settingsVersion++;Save();if(current!=null)Render();else RefreshModeControls();}
     void RefreshModeControls() {
+        stop.Enabled=current!=null&&current.ready;
         string mode=settings.repeatMode=="one"?"1曲リピート":settings.repeatMode=="all"?"全曲リピート":"リピートオフ";
         shuffle.Active=settings.shuffle;shuffle.ForeColor=settings.shuffle?mint:muted;
         shuffle.AccessibleName="ランダム再生: "+(settings.shuffle?"オン":"オフ");tips.SetToolTip(shuffle,shuffle.AccessibleName+"（クリックで切り替え）");shuffle.Invalidate();
         repeat.Active=settings.repeatMode!="off";repeat.Glyph=settings.repeatMode=="one"?"repeat-one":"repeat";repeat.ForeColor=repeat.Active?mint:muted;
         repeat.AccessibleName=mode;tips.SetToolTip(repeat,mode+"（クリック: オフ → 全曲 → 1曲）");repeat.Invalidate();
         modeLabel.Text=(settings.shuffle?"ランダム":"登録順")+" / "+mode;
-        if(coverWindow!=null&&!coverWindow.IsDisposed)coverWindow.UpdateControls(current!=null&&current.ready,current!=null&&current.track!=null&&current.track.playing,current!=null&&current.canPrevious,current!=null&&current.canNext,settings.repeatMode,settings.shuffle,settings.lyricsEnabled);
+        if(coverWindow!=null&&!coverWindow.IsDisposed)coverWindow.UpdateControls(current!=null&&current.ready&&PlayableCount>0,current!=null&&current.track!=null&&current.track.playing,current!=null&&current.canPrevious,current!=null&&current.canNext,settings.repeatMode,settings.shuffle,settings.lyricsEnabled);
     }
     void LayoutControls() {
-        int width=ClientSize.Width;
-        compact.SetBounds(width-130,22,32,30); minimize.SetBounds(width-91,22,32,30); close.SetBounds(width-52,22,32,30);
-        playlists.SetBounds(24,78,width-204,40); add.SetBounds(width-172,78,82,40); remove.SetBounds(width-82,78,58,40);
-        status.SetBounds(28,125,width-56,20);
-        cover.SetBounds(38,163,128,128); caption.SetBounds(186,165,width-221,18);
-        title.SetBounds(183,190,width-218,65); artist.SetBounds(186,264,width-221,23);
-        seek.SetBounds(34,310,width-68,20); time.SetBounds(40,334,width-80,20);
-        previous.SetBounds(width/2-105,365,42,42); play.SetBounds(width/2-30,355,60,60); next.SetBounds(width/2+63,365,42,42);
-        shuffle.SetBounds(width/2-184,365,42,42);repeat.SetBounds(width/2+142,365,42,42);
+        // Minimizing produces a 0 x 0 client area; preserve the restored layout and region.
+        if(WindowState==FormWindowState.Minimized||ClientSize.Width<=0||ClientSize.Height<=0)return;
+        int width=PlayerWidth;
+        dockCover.SetBounds(width-(coverDocked?128:176),46,100,26);
+        coverHost.Visible=coverDocked;
+        if(coverDocked)coverHost.SetBounds(width+12,122,Math.Max(360,ClientSize.Width-width-24),ClientSize.Height-134);
+        int headerWidth=sunoTabSelected?ClientSize.Width:width;
+        onTop.SetBounds(headerWidth-230,14,94,26);theme.SetBounds(headerWidth-130,12,32,30);
+        compact.SetBounds(width-68,46,42,26);minimize.SetBounds(headerWidth-91,12,32,30);close.SetBounds(headerWidth-52,12,32,30);
+        playlists.SetBounds(24,122,width-204,40); add.SetBounds(width-172,122,82,40); remove.SetBounds(width-82,122,58,40);
+        status.SetBounds(28,169,width-56,20);
+        cover.SetBounds(38,207,128,128); caption.SetBounds(186,209,width-221,18);
+        title.SetBounds(183,234,width-218,65); artist.SetBounds(186,308,width-221,23);
+        seek.SetBounds(34,354,width-68,20); time.SetBounds(40,378,width-80,20);
+        previous.SetBounds(width/2-105,409,42,42); play.SetBounds(width/2-30,399,60,60); next.SetBounds(width/2+63,409,42,42);
+        shuffle.SetBounds(width/2-184,409,42,42);repeat.SetBounds(width/2+142,409,42,42);
+        stop.Visible=coverDocked;
+        if(coverDocked) {
+            shuffle.SetBounds(width/2-178,409,42,42);previous.SetBounds(width/2-120,409,42,42);
+            play.SetBounds(width/2-62,399,60,60);stop.SetBounds(width/2+16,409,42,42);
+            next.SetBounds(width/2+76,409,42,42);repeat.SetBounds(width/2+136,409,42,42);
+        }
         bool expanded=!compactMode;
-        foreach(Control control in new Control[]{modeLabel,onTop,volume,tracks,showSuno,reload,obsLabel,copyObs,showCover,queueLabel}) control.Visible=expanded;
-        Control volumeLabel=Controls.Cast<Control>().First(c=>(string)c.Tag=="volumeLabel"); volumeLabel.Visible=expanded;
-        modeLabel.SetBounds(27,438,155,30); onTop.SetBounds(185,438,89,26); volumeLabel.SetBounds(width-176,443,36,20); volume.SetBounds(width-137,438,109,26);
-        queueLabel.SetBounds(28,481,width-56,21); tracks.SetBounds(24,503,width-48,Math.Max(1,(ClientSize.Height-590)/40)*40);
+        foreach(Control control in new Control[]{tracks,showSuno,reload,obsLabel,copyObs,showCover,queueLabel})control.Visible=expanded;
+        showCover.Visible=expanded&&!coverDocked;compact.Visible=!coverDocked;
+        cover.Cursor=coverDocked?Cursors.Default:Cursors.Hand;
+        tips.SetToolTip(cover,coverDocked?"歌詞カバーは右側に表示しています":"クリックして動くカバーと同期歌詞を開く");
+        modeLabel.SetBounds(27,470,width-54,26);
+        volumeControls.SetBounds(24,502,width-48,94);
+        queueLabel.SetBounds(28,611,width-56,21);tracks.SetBounds(24,635,width-48,Math.Max(1,(ClientSize.Height-722)/40)*40);
         int bottom=ClientSize.Height-72; showSuno.SetBounds(24,bottom,84,34); reload.SetBounds(116,bottom,92,34); showCover.SetBounds(216,bottom,Math.Min(86,width-408),34);
         obsLabel.SetBounds(28,ClientSize.Height-26,300,18); copyObs.SetBounds(width-184,bottom,160,34);
-        using(GraphicsPath path=Skin.Round(new RectangleF(0,0,width,ClientSize.Height),18)) { Region old=Region; Region=new Region(path); if(old!=null)old.Dispose(); }
+        playerTab.SetBounds(24,78,130,32);sunoTab.SetBounds(162,78,130,32);
+        playerTab.Active=!sunoTabSelected;sunoTab.Active=sunoTabSelected;
+        playerTab.Invalidate();sunoTab.Invalidate();
+        site.SetBounds(24,122,Math.Max(1,ClientSize.Width-48),Math.Max(1,ClientSize.Height-134));
+        if(sunoTabSelected)foreach(Control control in playerPageControls)control.Visible=false;
+        else foreach(Control control in new Control[]{playlists,add,remove,status,cover,caption,title,artist,seek,time,previous,play,next,shuffle,repeat,modeLabel,volumeControls,dockCover})control.Visible=true;
+        site.Visible=sunoTabSelected;
+        if(sunoTabSelected)site.BringToFront();
+        using(GraphicsPath path=Skin.Round(new RectangleF(0,0,ClientSize.Width,ClientSize.Height),18)) { Region old=Region; Region=new Region(path); if(old!=null)old.Dispose(); }
         Invalidate();
     }
     protected override void OnPaint(PaintEventArgs e) {
+        if(WindowState==FormWindowState.Minimized||ClientSize.Width<=1||ClientSize.Height<=1)return;
         base.OnPaint(e); Graphics g=e.Graphics; g.SmoothingMode=SmoothingMode.AntiAlias;
         Skin.Line(g,new RectangleF(.5f,.5f,ClientSize.Width-1,ClientSize.Height-1),18,Skin.Edge);
-        Skin.Fill(g,new RectangleF(24,151,ClientSize.Width-48,151),18,panel);
+        if(!sunoTabSelected)Skin.Fill(g,new RectangleF(24,195,PlayerWidth-48,151),18,panel);
         Skin.Glyph(g,"brand",new Rectangle(27,25,26,28),mint);
         using(Font brand=new Font("Segoe UI",11,FontStyle.Bold)) TextRenderer.DrawText(g,"SUNO MINI",brand,new Rectangle(67,20,180,23),ForeColor);
-        using(Font sub=new Font("Segoe UI",7.2f)) TextRenderer.DrawText(g,"P L A Y L I S T   P L A Y E R",sub,new Rectangle(68,43,210,16),muted);
-        if(!compactMode) using(Pen line=new Pen(Skin.Edge)){g.DrawLine(line,28,478,ClientSize.Width-28,478);g.DrawLine(line,28,ClientSize.Height-86,ClientSize.Width-28,ClientSize.Height-86);}
+        using(Font sub=new Font("Segoe UI",7.2f)) TextRenderer.DrawText(g,"PLAYLIST / ALBUM PLAYER  ·  v" + Program.ReleaseVersion,sub,new Rectangle(68,43,210,16),muted);
+        if(!sunoTabSelected&&!compactMode) using(Pen line=new Pen(Skin.Edge)){g.DrawLine(line,28,606,PlayerWidth-28,606);g.DrawLine(line,28,ClientSize.Height-86,PlayerWidth-28,ClientSize.Height-86);}
     }
     protected override void WndProc(ref Message m) {
         base.WndProc(ref m);
@@ -272,23 +576,46 @@ public class PlayerForm : Form {
             m.Result=(IntPtr)hit;
         }
     }
+    async Task PlaySelectedTrack() {
+        int index=tracks.SelectedIndex;
+        if(current==null||current.tracks==null||index<0||index>=current.tracks.Length)return;
+        if(!current.tracks[index].enabled){status.Text="この曲は一時OFFです。目マークまたはSpaceでONに戻せます。";return;}
+        await Run("start("+index+")");
+    }
+    async Task ToggleTrack(int index) {
+        if(!documentReady||switching||current==null||current.tracks==null||index<0||index>=current.tracks.Length||playlists.SelectedItem==null||NormalizeUrl(current.playlistUrl)!=playlists.SelectedItem.Url)return;
+        Track track=current.tracks[index];
+        settingsVersion++;
+        await Run("toggleTrackEnabled("+json.Serialize(track.id)+","+json.Serialize(current.queueToken)+")");
+        await Poll();
+    }
     void DrawTrack(object sender,DrawItemEventArgs e) {
         if(e.Index<0 || current==null || current.tracks==null || e.Index>=current.tracks.Length) return;
-        bool active=current.index==e.Index;
+        Track track=current.tracks[e.Index]; bool active=current.index==e.Index && track.enabled;
         Rectangle row=new Rectangle(e.Bounds.X,e.Bounds.Y+2,e.Bounds.Width,e.Bounds.Height-4);
-        if(active||(e.State&DrawItemState.Selected)!=0) Skin.Fill(e.Graphics,row,10,active?Color.FromArgb(34,47,42):panel);
-        string number=(e.Index+1).ToString("00");
-        if(active) Skin.Glyph(e.Graphics,"brand",new Rectangle(e.Bounds.X+12,e.Bounds.Y+12,15,20),mint);
-        else TextRenderer.DrawText(e.Graphics,number,Font,new Rectangle(e.Bounds.X+8,e.Bounds.Y+12,28,20),muted);
-        TextRenderer.DrawText(e.Graphics,current.tracks[e.Index].title,Font,new Rectangle(e.Bounds.X+45,e.Bounds.Y+12,e.Bounds.Width-107,20),active?mint:ForeColor,TextFormatFlags.EndEllipsis|TextFormatFlags.SingleLine);
-        TextRenderer.DrawText(e.Graphics,Time(current.tracks[e.Index].duration),Font,new Rectangle(e.Bounds.Right-55,e.Bounds.Y+12,45,20),muted,TextFormatFlags.Right|TextFormatFlags.SingleLine);
+        if(active||(e.State&DrawItemState.Selected)!=0) Skin.Fill(e.Graphics,row,10,active?Skin.ActiveSurface:panel);
+        Color ink=track.enabled?(active?mint:ForeColor):Color.FromArgb((muted.R+background.R)/2,(muted.G+background.G)/2,(muted.B+background.B)/2);
+        Skin.Glyph(e.Graphics,track.enabled?"eye":"eye-off",new Rectangle(e.Bounds.X+8,e.Bounds.Y+8,30,24),track.enabled?muted:ink);
+        TextRenderer.DrawText(e.Graphics,(e.Index+1).ToString("00"),Font,new Rectangle(e.Bounds.X+42,e.Bounds.Y+12,28,20),track.enabled?muted:ink);
+        TextRenderer.DrawText(e.Graphics,track.title+(track.enabled?"":"  · OFF"),Font,new Rectangle(e.Bounds.X+77,e.Bounds.Y+12,e.Bounds.Width-139,20),ink,TextFormatFlags.EndEllipsis|TextFormatFlags.SingleLine);
+        TextRenderer.DrawText(e.Graphics,Time(track.duration),Font,new Rectangle(e.Bounds.Right-55,e.Bounds.Y+12,45,20),track.enabled?muted:ink,TextFormatFlags.Right|TextFormatFlags.SingleLine);
     }
     SavedSettings LoadSettings() {
+        string settingsPath=Path.Combine(settingsDirectory,"playlists.json");
+        bool firstRun=!File.Exists(settingsPath);
         SavedSettings result=null;
-        try { result=json.Deserialize<SavedSettings>(File.ReadAllText(Path.Combine(settingsDirectory,"playlists.json"),Encoding.UTF8)); } catch { }
-        if(result==null) {result=new SavedSettings();result.playlists.Add(new PlaylistEntry{Name="お気に入り",Url=DefaultUrl});}
+        try { result=json.Deserialize<SavedSettings>(File.ReadAllText(settingsPath,Encoding.UTF8)); } catch { }
+        if(result==null) {
+            result=new SavedSettings();
+            // A distribution seed is used only when no user settings file exists.
+            // Deleting registrations saves an empty file, so the seeds stay deleted.
+            if(firstRun) try {
+                List<PlaylistEntry> samples=json.Deserialize<List<PlaylistEntry>>(File.ReadAllText(Path.Combine(root,"initial-library.json"),Encoding.UTF8));
+                if(samples!=null) result.playlists=samples;
+            } catch { }
+        }
         if(result.playlists==null) result.playlists=new List<PlaylistEntry>();
-        result.NormalizeModes();
+        result.NormalizeModes();result.NormalizeVolume();
         result.playlists=result.playlists.Where(p=>p!=null&&NormalizeUrl(p.Url)!=null).GroupBy(p=>NormalizeUrl(p.Url)).Select(g=>{PlaylistEntry p=g.First();p.Url=NormalizeUrl(p.Url);return p;}).ToList();
         return result;
     }
@@ -298,37 +625,37 @@ public class PlayerForm : Form {
     public static string NormalizeUrl(string value) {
         Uri uri; if(!Uri.TryCreate((value??"").Trim(),UriKind.Absolute,out uri)||uri.Scheme!="https"||(uri.Host!="suno.com"&&uri.Host!="www.suno.com")||!uri.IsDefaultPort||!String.IsNullOrEmpty(uri.UserInfo)) return null;
         string[] parts=uri.AbsolutePath.Trim('/').Split('/'); Guid id;
-        if(parts.Length!=2||parts[0]!="playlist"||!Guid.TryParse(parts[1],out id)) return null;
-        return "https://suno.com/playlist/"+id.ToString();
+        if(parts.Length!=2||(parts[0]!="playlist"&&parts[0]!="album")||!Guid.TryParse(parts[1],out id)) return null;
+        return "https://suno.com/"+parts[0]+"/"+id.ToString();
     }
     async Task AddPlaylist() {
         using(Form dialog=new Form()) {
-            dialog.Text="URLからプレイリストを登録"; dialog.Icon=Icon; dialog.ClientSize=new Size(570,208); dialog.StartPosition=FormStartPosition.CenterParent; dialog.BackColor=background; dialog.ForeColor=ForeColor; dialog.Font=Font; dialog.FormBorderStyle=FormBorderStyle.FixedDialog; dialog.MaximizeBox=false; dialog.MinimizeBox=false;
-            Label label=new Label{Text="SUNOのプレイリストURL",Bounds=new Rectangle(18,18,530,22)};
-            TextBox input=new TextBox{Name="PlaylistUrl",AccessibleName="SUNOプレイリストURL",Bounds=new Rectangle(18,49,530,29),BackColor=panel,ForeColor=ForeColor};
-            Label hint=new Label{Text="https://suno.com/playlist/… を貼り付けてください。",Bounds=new Rectangle(18,89,530,40),ForeColor=muted};
+            dialog.Text="URLからPlaylist / Albumを登録"; dialog.Icon=Icon; dialog.ClientSize=new Size(570,208); dialog.StartPosition=FormStartPosition.CenterParent; dialog.BackColor=background; dialog.ForeColor=ForeColor; dialog.Font=Font; dialog.FormBorderStyle=FormBorderStyle.FixedDialog; dialog.MaximizeBox=false; dialog.MinimizeBox=false;
+            Label label=new Label{Text="SUNOのPlaylist / Album URL",Bounds=new Rectangle(18,18,530,22)};
+            TextBox input=new TextBox{Name="PlaylistUrl",AccessibleName="SUNO Playlist / Album URL",Bounds=new Rectangle(18,49,530,29),BackColor=panel,ForeColor=ForeColor};
+            Label hint=new Label{Text="https://suno.com/playlist/… または /album/… を貼り付けてください。",Bounds=new Rectangle(18,89,530,40),ForeColor=muted};
             Button ok=new Button{Text="登録",Bounds=new Rectangle(444,153,103,31)};
             Button cancel=new Button{Text="キャンセル",DialogResult=DialogResult.Cancel,Bounds=new Rectangle(328,153,103,31)};
-            ok.Click+=delegate {if(NormalizeUrl(input.Text)==null){hint.Text="SUNOのプレイリストURLを確認してください。";hint.ForeColor=Color.FromArgb(241,166,149);input.Focus();return;}dialog.DialogResult=DialogResult.OK;};
+            ok.Click+=delegate {if(NormalizeUrl(input.Text)==null){hint.Text="SUNOのPlaylist / Album URLを確認してください。";hint.ForeColor=Color.FromArgb(241,166,149);input.Focus();return;}dialog.DialogResult=DialogResult.OK;};
             dialog.Controls.AddRange(new Control[]{label,input,hint,cancel,ok}); dialog.AcceptButton=ok;dialog.CancelButton=cancel;
             if(dialog.ShowDialog(this)!=DialogResult.OK) return;
             await RegisterPlaylist(input.Text);
         }
     }
     async Task<bool> RegisterPlaylist(string value) {
-        string url=NormalizeUrl(value); if(url==null) throw new ArgumentException("SUNOのプレイリストURLではありません。");
+        string url=NormalizeUrl(value); if(url==null) throw new ArgumentException("SUNOのPlaylist / Album URLではありません。");
         PlaylistEntry existing=settings.playlists.Find(p=>p.Url==url); bool added=existing==null;
         if(existing==playlists.SelectedItem&&existing!=null) {status.Text="このプレイリストは登録済みです。";return false;}
         saving=true;
         try {
-            if(added) {existing=new PlaylistEntry{Name="新しいプレイリスト",Url=url};settings.playlists.Add(existing);playlists.Items.Add(existing);}
+            if(added) {existing=new PlaylistEntry{Name=url.Contains("/album/")?"新しいAlbum":"新しいPlaylist",Url=url};settings.playlists.Add(existing);playlists.Items.Add(existing);}
             playlists.SelectedItem=existing;settings.selected=existing.Url;remove.Enabled=true;reload.Enabled=true;Save();
         } finally {saving=false;}
         await NavigateSelected();return added;
     }
     async Task RemoveSelectedPlaylist(bool ask) {
         PlaylistEntry selected=playlists.SelectedItem;if(selected==null) return;
-        if(ask&&MessageBox.Show(this,"「"+selected.Name+"」を登録一覧から削除しますか？\n\nSUNO上のプレイリストと曲は残ります。再生中の曲は停止します。","プレイリストの登録を削除",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
+        if(ask&&MessageBox.Show(this,"「"+selected.Name+"」を登録一覧から削除しますか？\n\nSUNO上のPlaylist / Albumと曲は残ります。再生中の曲は停止します。","プレイリストの登録を削除",MessageBoxButtons.YesNo,MessageBoxIcon.Question,MessageBoxDefaultButton.Button2)!=DialogResult.Yes) return;
         saving=true;
         try {
             int index=playlists.SelectedIndex;settings.playlists.Remove(selected);playlists.Items.RemoveAt(index);
@@ -339,18 +666,20 @@ public class PlayerForm : Form {
     }
     void ShowEmptyLibrary() {
         current=null;trackSignature="";tracks.Items.Clear();publicState="{\"connected\":false,\"track\":null}";
-        title.Text="プレイリストを登録";artist.Text="URL登録から追加できます";caption.Text="YOUR PLAYLISTS";
-        status.Text="登録したプレイリストはありません。";status.ForeColor=muted;queueLabel.Text="プレイリスト   /   00 TRACKS";
+        title.Text="Playlist / Albumを登録";artist.Text="URL登録から追加できます";caption.Text="YOUR PLAYLISTS";
+        status.Text="登録したPlaylist / Albumはありません。";status.ForeColor=muted;queueLabel.Text="プレイリスト   /   00 TRACKS";
         previous.Enabled=play.Enabled=next.Enabled=remove.Enabled=reload.Enabled=false;
         play.Text="▶ 再生";play.Glyph="play";play.Invalidate();seek.Value=0;time.Text="0:00  /  0:00";
-        if(cover.Image!=null){cover.Image.Dispose();cover.Image=null;}lastCover="";imageVersion++;
+        cover.ReplaceImage(null);lastCover="";imageVersion++;
         RefreshModeControls();
     }
     async Task Initialize() {
-        site.Show(); site.Hide();
+        // Create the same embedded control's handle even while its page is hidden.
+        IntPtr playbackHandle=web.Handle;
         CoreWebView2EnvironmentOptions options=new CoreWebView2EnvironmentOptions(); options.AdditionalBrowserArguments="--autoplay-policy=no-user-gesture-required";
         CoreWebView2Environment env=await CoreWebView2Environment.CreateAsync(null,Path.Combine(data,"webview"),options);
         await web.EnsureCoreWebView2Async(env);
+        web.CoreWebView2.WebResourceResponseReceived += ObserveLyricsResponse;
         web.CoreWebView2.WebResourceResponseReceived += async delegate(object sender,CoreWebView2WebResourceResponseReceivedEventArgs e) {
             string url=SafeCover(e.Request.Uri);
             if(url==""||e.Response.StatusCode!=200||coverCache.ContainsKey(url)) return;
@@ -385,7 +714,7 @@ public class PlayerForm : Form {
         await web.CoreWebView2.Profile.SetPermissionStateAsync(CoreWebView2PermissionKind.Autoplay,"https://www.suno.com",CoreWebView2PermissionState.Allow);
         web.CoreWebView2.NavigationStarting += delegate(object sender,CoreWebView2NavigationStartingEventArgs e) {
             Uri uri;if(e.Uri!="about:blank"&&(!Uri.TryCreate(e.Uri,UriKind.Absolute,out uri)||uri.Scheme!="https")){e.Cancel=true;return;}
-            activeNavigationId=e.NavigationId;documentVersion++;documentReady=false;
+            activeNavigationId=e.NavigationId;documentVersion++;documentReady=false;lyricsObservation.BeginDocument();ResetPlaybackBootstrap();
             current=null;previous.Enabled=play.Enabled=next.Enabled=false;RefreshModeControls();publicState="{\"connected\":false,\"track\":null}";
         };
         web.CoreWebView2.NavigationCompleted+=delegate(object sender,CoreWebView2NavigationCompletedEventArgs e){
@@ -395,23 +724,52 @@ public class PlayerForm : Form {
         await web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(File.ReadAllText(Path.Combine(root,"player-bridge.js"),Encoding.UTF8));
         await web.CoreWebView2.AddScriptToExecuteOnDocumentCreatedAsync(File.ReadAllText(Path.Combine(root,"media-bridge.js"),Encoding.UTF8));
         initialized=true; if(qaDirectory!=null) web.CoreWebView2.IsMuted=true;
-        await NavigateSelected(); timer.Start(); site.Hide();
+        await NavigateSelected(); timer.Start();
+    }
+    async void ObserveLyricsResponse(object sender,CoreWebView2WebResourceResponseReceivedEventArgs e) {
+        LyricsObserverMetrics observation=lyricsObservation.Observe(e.Request.Uri,e.Response.StatusCode);
+        string id=LyricsResponse.SongId(e.Request.Uri);if(id==null||closing)return;
+        int version=documentVersion,code=e.Response.StatusCode;
+        if(!(code>=200&&code<300)&&code!=401&&code!=403&&code!=404){observation.Stage=LyricsObserverStage.HttpFailure;return;}
+        try {
+            // This token is an in-memory generation counter, never a credential.
+            string token=await web.CoreWebView2.ExecuteScriptAsync("window.SunoMiniMedia?.observationToken()");
+            int generation;if(!Int32.TryParse(token,out generation)){observation.Stage=LyricsObserverStage.BridgeUnavailable;return;}
+            observation.bridgeAvailable=true;
+            if(closing||version!=documentVersion){observation.Stage=LyricsObserverStage.DocumentChanged;return;}
+            Dictionary<string,object> payload=null;
+            if(code>=200&&code<300) {
+                observation.Stage=LyricsObserverStage.ReadingContent;
+                using(Stream source=await e.Response.GetContentAsync())using(MemoryStream buffer=new MemoryStream()) {
+                    if(source==null){observation.Stage=LyricsObserverStage.EmptyContent;return;}byte[] chunk=new byte[32768];int size;
+                    while((size=await source.ReadAsync(chunk,0,chunk.Length))>0) {if(buffer.Length+size>2000000){observation.Stage=LyricsObserverStage.OversizedContent;return;}buffer.Write(chunk,0,size);}
+                    payload=LyricsResponse.Payload(new UTF8Encoding(false,true).GetString(buffer.ToArray()),id);
+                }
+                if(payload==null){observation.Stage=LyricsObserverStage.UnsupportedPayload;return;}
+                object rows;if(payload.TryGetValue("aligned_lyrics",out rows))observation.alignedLyricRows=((List<object>)rows).Count;
+                if(payload.TryGetValue("aligned_words",out rows))observation.alignedWordRows=((List<object>)rows).Count;
+            }
+            if(closing||version!=documentVersion){observation.Stage=LyricsObserverStage.DocumentChanged;return;}
+            observation.Stage=LyricsObserverStage.BridgeCallFailed;
+            string accepted=await web.CoreWebView2.ExecuteScriptAsync("window.SunoMiniMedia?.observeLyrics("+json.Serialize(id)+","+json.Serialize(payload)+","+code+","+generation+",'webview')");
+            observation.Stage=accepted=="true"?LyricsObserverStage.Accepted:LyricsObserverStage.BridgeRejected;
+        }catch {observation.Stage=observation.Stage==LyricsObserverStage.ReadingContent?LyricsObserverStage.ContentReadFailed:LyricsObserverStage.BridgeCallFailed;}
     }
     async Task NavigateSelected() {
         if(!initialized) return;
         switching=true;int version=++navigationVersion;
+        ResetPlaybackBootstrap();
         documentReady=false;
         previous.Enabled=play.Enabled=next.Enabled=false;current=null;RefreshModeControls();
         try {
             await Run("pause()");
             if(version!=navigationVersion)return;
             PlaylistEntry selected=playlists.SelectedItem;
-            if(selected==null) {settings.selected=null;Save();mediaActivated=false;hideAfterPlayback=false;site.Hide();web.CoreWebView2.Navigate("about:blank");ShowEmptyLibrary();return;}
+            if(selected==null) {settings.selected=null;Save();web.CoreWebView2.Navigate("about:blank");ShowEmptyLibrary();return;}
             settings.selected=selected.Url; Save();remove.Enabled=reload.Enabled=true;
-            current=null; trackSignature=""; tracks.Items.Clear(); title.Text="プレイリストを読み込み中"; artist.Text=""; status.Text="SUNOから曲順を読み込んでいます…"; caption.Text="PLAYLIST RADIO"; play.Enabled=false;
+            current=null; trackSignature=""; tracks.Items.Clear(); title.Text="Playlist / Albumを読み込み中"; artist.Text=""; status.Text="SUNOから曲順を読み込んでいます…"; caption.Text=current!=null&&current.playlistUrl!=null&&current.playlistUrl.Contains("/album/")?"ALBUM RADIO":"PLAYLIST RADIO"; play.Enabled=false;
             publicState="{\"connected\":false,\"track\":null}";
-            mediaActivated=false; hideAfterPlayback=false;
-            if(cover.Image!=null) { cover.Image.Dispose(); cover.Image=null; } lastCover=""; imageVersion++;
+            cover.ReplaceImage(null);lastCover="";imageVersion++;
             activeNavigationId=0;web.CoreWebView2.Navigate(selected.Url);
         } finally { if(version==navigationVersion)switching=false; }
     }
@@ -422,9 +780,9 @@ public class PlayerForm : Form {
         string source=web.Source==null?"":web.Source.ToString();
         if(!source.StartsWith("https://suno.com/")&&!source.StartsWith("https://www.suno.com/")) return null;
         try {
-            if(!mediaActivated && transport && !method.StartsWith("seek(")) {
-                if(!site.Visible) { hideAfterPlayback=true; site.Show(); site.WindowState=FormWindowState.Normal; }
-            }
+            // Some WebView runtimes do not load their first audio source until the
+            // document has been rendered. Reveal this same page only for bootstrap.
+            if(transport&&!method.StartsWith("seek("))BeginPlaybackBootstrap();
             return await web.CoreWebView2.ExecuteScriptAsync("window.SunoMini ? window.SunoMini."+method+" : null");
         }
         catch(Exception e) { status.Text="SUNOとの接続を確認してください: "+e.Message; return null; }
@@ -438,11 +796,7 @@ public class PlayerForm : Form {
             if(raw==null||raw.ToString()=="null") { publicState="{\"connected\":false,\"track\":null}"; status.Text="SUNO画面で読み込み状態を確認してください。"; return; }
             Snapshot snapshot=json.Deserialize<Snapshot>(raw.ToString()); if(snapshot==null) return;
             if(NormalizeUrl(snapshot.playlistUrl)!=playlists.SelectedItem.Url) {publicState="{\"connected\":false,\"track\":null}";return;}
-            current=snapshot; Render();
-            if(snapshot.track!=null&&snapshot.track.playing&&snapshot.track.position>0.3&&snapshot.track.duration>0) {
-                mediaActivated=true;
-                if(hideAfterPlayback) { hideAfterPlayback=false; site.Hide(); Activate(); }
-            }
+            current=snapshot; Render();ObservePlaybackActivation(snapshot);
             if(qaDirectory!=null && !snapshot.ready) {
                 string diagnostic=await web.CoreWebView2.ExecuteScriptAsync("({title:document.title,url:location.origin+location.pathname,width:innerWidth,height:innerHeight,visibility:document.visibilityState,text:document.body?document.body.innerText.slice(0,2000):''})");
                 File.WriteAllText(Path.Combine(qaDirectory,"suno-load-diagnostic.json"),diagnostic,new UTF8Encoding(false));
@@ -452,19 +806,21 @@ public class PlayerForm : Form {
     }
     void Render() {
         int count=current.tracks==null?0:current.tracks.Length;
-        queueLabel.Text="プレイリスト   /   "+count.ToString("00")+" TRACKS";
-        status.Text=!String.IsNullOrEmpty(current.error)?current.error:current.ready?"● 接続済み  ·  "+count+"曲  ·  "+(settings.shuffle?"ランダム再生":"登録順で再生"):"読み込み中  "+count+" / "+current.expected+"曲  — SUNO画面で確認できます";
+        queueLabel.Text=(current.playlistUrl!=null&&current.playlistUrl.Contains("/album/")?"ALBUM":"PLAYLIST")+"   /   "+PlayableCount+" ON · "+(count-PlayableCount)+" OFF";
+        status.Text=!String.IsNullOrEmpty(current.error)?current.error:current.ready&&PlayableCount==0?"全曲OFFです。目マークまたはSpaceでONに戻してください。":current.ready?"● 接続済み  ·  "+PlayableCount+"曲ON  ·  "+(settings.shuffle?"ランダム再生":"登録順で再生"):"読み込み中  "+count+" / "+current.expected+"曲  — SUNO画面で確認できます";
         status.ForeColor=current.ready?mint:muted;
-        play.Enabled=current.ready;previous.Enabled=current.ready&&current.canPrevious;next.Enabled=current.ready&&current.canNext;
+        play.Enabled=current.ready&&PlayableCount>0;previous.Enabled=current.ready&&current.canPrevious;next.Enabled=current.ready&&current.canNext;
         if(current.ready&&playlists.SelectedItem!=null&&!String.IsNullOrWhiteSpace(current.playlistTitle)) {
             PlaylistEntry entry=(PlaylistEntry)playlists.SelectedItem;
             if(entry.Name!=current.playlistTitle) { entry.Name=current.playlistTitle; saving=true; int i=playlists.SelectedIndex; playlists.Items[i]=entry; playlists.SelectedIndex=i; saving=false; Save(); }
         }
         string signature=String.Join("|",(current.tracks??new Track[0]).Select(t=>t.id+":"+t.title));
         if(signature!=trackSignature) { tracks.BeginUpdate(); tracks.Items.Clear(); foreach(Track t in current.tracks??new Track[0]) tracks.Items.Add(t.title); tracks.EndUpdate(); trackSignature=signature; }
+        for(int i=0;i<count;i++)tracks.Items[i]=current.tracks[i].title+" / "+(current.tracks[i].enabled?"ON":"OFF");
         tracks.Invalidate();
         Track track=current.track;
         if(track!=null) {
+            lastObservedSongId=track.id;
             title.Text=track.title; artist.Text=track.artist; caption.Text=(track.playing?"NOW PLAYING":"PAUSED")+"   ·   "+(current.index+1)+" / "+count;
             play.Text=track.playing?"Ⅱ 一時停止":"▶ 再生"; play.AccessibleName=play.Text; play.Glyph=track.playing?"pause":"play"; play.Invalidate(); time.Text=Time(track.position)+"  /  "+Time(track.duration);
             if(!seeking) seek.Value=track.duration>0?(int)Math.Max(0,Math.Min(1000,track.position/track.duration*1000)):0;
@@ -472,18 +828,17 @@ public class PlayerForm : Form {
             if(image!=lastCover) { lastCover=image; LoadCover(image,++imageVersion); }
         } else {
             title.Text=current.ready?"再生する準備ができました":"プレイリストを読み込み中"; artist.Text=current.playlistTitle??"";
-            caption.Text="PLAYLIST RADIO"; play.Text="▶ 再生"; play.Glyph="play";
+            caption.Text=current!=null&&current.playlistUrl!=null&&current.playlistUrl.Contains("/album/")?"ALBUM RADIO":"PLAYLIST RADIO"; play.Text="▶ 再生"; play.Glyph="play";
         }
-        publicState=json.Serialize(new {connected=current.ready&&track!=null,track=track,playlist=current.playlistTitle,index=current.index,count=count,repeat=settings.repeat,repeatMode=settings.repeatMode,shuffle=settings.shuffle,lyricsEnabled=settings.lyricsEnabled});
+        publicState=json.Serialize(new {connected=current.ready&&track!=null,track=track,playlist=current.playlistTitle,index=current.index,count=count,repeat=settings.repeat,repeatMode=settings.repeatMode,shuffle=settings.shuffle,lyricsEnabled=settings.lyricsEnabled,playbackDiagnostics=current.playbackDiagnostics,lyricsDiagnostics=track==null?null:lyricsObservation.Snapshot(track.id)});
         RefreshModeControls();
     }
     void LoadCover(string url,int version) {
-        if(cover.Image!=null) { cover.Image.Dispose(); cover.Image=null; }
-        if(url=="") return;
+        if(url=="") {cover.ReplaceImage(null);return;}
         try {
             byte[] bytes;
             if(!coverCache.TryGetValue(url,out bytes)||version!=imageVersion||closing) return;
-            using(MemoryStream stream=new MemoryStream(bytes)) using(Image image=Image.FromStream(stream)) { if(version==imageVersion) cover.Image=new Bitmap(image); }
+            using(MemoryStream stream=new MemoryStream(bytes)) using(Image image=Image.FromStream(stream)) { if(version==imageVersion) cover.ReplaceImage(new Bitmap(image)); }
         } catch(Exception error) { if(qaDirectory!=null) File.WriteAllText(Path.Combine(qaDirectory,"cover-error.txt"),error.ToString(),new UTF8Encoding(false)); }
     }
     static string SafeCover(string value) { Uri uri; return Uri.TryCreate(value,UriKind.Absolute,out uri)&&uri.Scheme=="https"&&(uri.Host.EndsWith(".suno.ai")||uri.Host.EndsWith(".suno.com"))&&String.IsNullOrEmpty(uri.UserInfo)?value:""; }
@@ -513,8 +868,8 @@ public class PlayerForm : Form {
                 int code=200; string mime="application/json; charset=utf-8"; byte[] body;
                 string route=first.Length>1?first[1].Split('?')[0]:"";
                 if(!allowed||first[0]!="GET") { code=403; body=Encoding.UTF8.GetBytes("{}"); }
-                else if(route=="/state") body=Encoding.UTF8.GetBytes(publicState);
-                else if(route=="/health") body=Encoding.UTF8.GetBytes("{\"app\":\"suno-standalone-player\",\"version\":\"0.6.0\"}");
+                else if(route=="/state") body=Encoding.UTF8.GetBytes(StateWithLyricsDiagnostics());
+                else if(route=="/health") body=Encoding.UTF8.GetBytes("{\"app\":\"suno-standalone-player\",\"version\":\"0.7.8\"}");
                 else if(route=="/overlay"||route=="/overlay.js"||route=="/overlay.css"||route=="/cover"||route=="/cover.js"||route=="/cover.css"||route=="/lyrics-timeline.js") {
                     string name=route=="/overlay"?"overlay.html":route=="/cover"?"cover.html":route.Substring(1);
                     body=File.ReadAllBytes(Path.Combine(root,"web",name)); mime=route.EndsWith(".js")?"text/javascript; charset=utf-8":route.EndsWith(".css")?"text/css; charset=utf-8":"text/html; charset=utf-8";
@@ -525,18 +880,107 @@ public class PlayerForm : Form {
         }
     }
 
+    string StateWithLyricsDiagnostics() {
+        // The server may read this while navigation/polling has no accepted queue snapshot.
+        // Use a separate serializer and the synchronized ledger; never read WebView/UI from its thread.
+        var serializer=new JavaScriptSerializer();
+        var state=serializer.Deserialize<Dictionary<string,object>>(publicState);
+        object trackValue,idValue;string id=null;
+        if(state.TryGetValue("track",out trackValue)) {
+            var track=trackValue as Dictionary<string,object>;
+            if(track!=null&&track.TryGetValue("id",out idValue))id=idValue as string;
+        }
+        string context=id!=null?"current":lastObservedSongId!=null?"last-observed":"none";
+        state["lyricsDiagnostics"]=lyricsObservation.Snapshot(id??lastObservedSongId,context);
+        return serializer.Serialize(state);
+    }
+    void BindVolumeControls(VolumeControls control) {
+        control.VolumeRequested+=async value=>{await SetVolume(value);};
+        control.PresetRequested+=async index=>{
+            if(index>=0&&index<settings.volumePresets.Count&&settings.volumePresets[index].configured)
+                await SetVolume(settings.volumePresets[index].volume);
+        };
+        control.EditRequested+=delegate{EditVolumePresets(control.FindForm());};
+    }
+    async Task SetVolume(double value) {
+        settings.volume=VolumeControls.Normalize(value);settingsVersion++;
+        RefreshVolumeControls();volumeSaveTimer.Stop();volumeSaveTimer.Start();
+        await Run("configure("+PlaybackOptions()+")");
+    }
+    void RefreshVolumeControls() {
+        settings.NormalizeVolume();volumeControls.UpdateState(settings.volume,settings.volumePresets);
+        if(coverWindow!=null&&!coverWindow.IsDisposed)coverWindow.VolumePanel.UpdateState(settings.volume,settings.volumePresets);
+    }
+    void EditVolumePresets(Form owner) {
+        using(var dialog=new VolumePresetDialog(settings.volumePresets,settings.volume)) {
+            dialog.Icon=Icon;
+            if(dialog.ShowDialog(owner??this)!=DialogResult.OK)return;
+            settings.volumePresets=dialog.Result;settings.NormalizeVolume();Save();RefreshVolumeControls();
+        }
+    }
+    void ShowSunoForLogin() {SelectMainTab(true);if(WindowState==FormWindowState.Minimized)WindowState=FormWindowState.Normal;Activate();}
+    async Task RetryLyrics() {
+        if(!initialized||web.CoreWebView2==null||current==null||current.track==null)return;
+        try {
+            await web.CoreWebView2.ExecuteScriptAsync("window.SunoMiniMedia?.retry("+json.Serialize(current.track.id)+")");
+            await Poll();
+        } catch(Exception error){status.Text="歌詞を再取得できません: "+error.Message;}
+    }
+    void EnsureCoverWindow() {
+        if(coverWindow!=null&&!coverWindow.IsDisposed)return;
+        coverWindow=new CoverWindow(data);
+        coverWindow.ControlsCollapsed=settings.coverControlsCollapsed;
+        coverWindow.ControlsCollapsedChanged+=delegate{settings.coverControlsCollapsed=coverWindow.ControlsCollapsed;Save();};
+        coverWindow.ThemeRequested+=delegate{ToggleTheme();};
+        coverWindow.TransportRequested+=async command=>{await Run(command);await Poll();};
+        coverWindow.ShuffleRequested+=async delegate{await SetPlaybackModes(!settings.shuffle,settings.repeatMode);};
+        coverWindow.RepeatRequested+=async delegate{await CycleRepeat();};
+        coverWindow.LyricsRequested+=delegate{ToggleLyrics();};
+        coverWindow.DockRequested+=async delegate{await ToggleCoverDock();};
+        coverWindow.RetryLyricsRequested+=async delegate{await RetryLyrics();};
+        coverWindow.LoginRequested+=delegate{ShowSunoForLogin();};
+        BindVolumeControls(coverWindow.VolumePanel);RefreshVolumeControls();RefreshModeControls();
+    }
     async Task OpenCover() {
         try {
-            if(coverWindow==null||coverWindow.IsDisposed) {
-                coverWindow=new CoverWindow(data);
-                coverWindow.TransportRequested+=async command=>{await Run(command);await Poll();};
-                coverWindow.ShuffleRequested+=async delegate {await SetPlaybackModes(!settings.shuffle,settings.repeatMode);};
-                coverWindow.RepeatRequested+=async delegate {await CycleRepeat();};
-                coverWindow.LyricsRequested+=delegate {ToggleLyrics();};
+            EnsureCoverWindow();RefreshModeControls();
+            if(!coverDocked){coverWindow.Show();coverWindow.WindowState=FormWindowState.Normal;coverWindow.Activate();}
+            else {Activate();coverHost.Focus();}
+            await coverWindow.Initialize();
+        } catch(Exception error){status.Text="歌詞カバーを開けません: "+error.Message;}
+    }
+    void UpdateCompactButton() {
+        compact.Enabled=!coverDocked;compact.Text=compactMode?"曲一覧を開く":"小さくする";
+        compact.Glyph=compactMode?"expand":"compact";tips.SetToolTip(compact,coverDocked?"Coverを分離すると小さくできます":compact.Text);
+        dockCover.Text=coverDocked?"Cover分離":"Cover合体";dockCover.AccessibleName=dockCover.Text;
+        tips.SetToolTip(dockCover,coverDocked?"Coverを独立したウィンドウへ戻す":"Coverを本体の右側へ合体する");
+    }
+    void FitToWorkArea() {
+        Rectangle work=Screen.FromControl(this).WorkingArea;
+        Size size=new Size(Math.Max(MinimumSize.Width,Math.Min(Width,work.Width)),Math.Max(MinimumSize.Height,Math.Min(Height,work.Height)));
+        Size=size;Location=new Point(Math.Max(work.Left,Math.Min(Left,work.Right-Width)),Math.Max(work.Top,Math.Min(Top,work.Bottom-Height)));
+    }
+    async Task ToggleCoverDock() {
+        if(dockChanging)return;dockChanging=true;
+        try {
+            EnsureCoverWindow();
+            if(WindowState!=FormWindowState.Normal)WindowState=FormWindowState.Normal;
+            if(!coverDocked) {
+                playerSizeBeforeDock=ClientSize;compactBeforeDock=compactMode;
+                int requestedCoverWidth=Math.Max(360,Math.Min(560,coverWindow.ClientSize.Width));
+                dockPlayerFraction=ClientSize.Width/(double)(ClientSize.Width+requestedCoverWidth);
+                coverDocked=true;compactMode=false;MinimumSize=new Size(864,788);
+                ClientSize=new Size(playerSizeBeforeDock.Width+requestedCoverWidth+24,Math.Max(844,playerSizeBeforeDock.Height));
+                coverWindow.AttachTo(coverHost);FitToWorkArea();
+            } else {
+                coverDocked=false;compactMode=compactBeforeDock;coverHost.Visible=false;
+                MinimumSize=new Size(480,compactMode?604:788);ClientSize=playerSizeBeforeDock;FitToWorkArea();
+                coverWindow.Detach();
             }
-            RefreshModeControls();
-            coverWindow.Show(); coverWindow.Activate(); await coverWindow.Initialize();
-        } catch(Exception error) {status.Text="歌詞カバーを開けません: "+error.Message;}
+            settings.coverDocked=coverDocked;Save();UpdateCompactButton();LayoutControls();RefreshModeControls();
+            await coverWindow.Initialize();
+        } catch(Exception error){status.Text="Coverの合体／分離を確認してください: "+error.Message;}
+        finally{dockChanging=false;}
     }
     async Task RestorePlayback() {
         try {
@@ -550,6 +994,83 @@ public class PlayerForm : Form {
             await Run("seek("+Number(previousTrack.position)+")");
             if(!previousTrack.playing) await Run("pause()");
         } finally {if(web.CoreWebView2!=null) web.CoreWebView2.IsMuted=false;}
+    }
+    async Task VerifyWindow() {
+        Directory.CreateDirectory(qaDirectory);
+        bool oldTheme=settings.lightTheme,oldFold=settings.coverControlsCollapsed,oldDock=settings.coverDocked;
+        var checks=new List<string>();Exception uiError=null;object receipt=null;
+        ThreadExceptionEventHandler capture=delegate(object sender,ThreadExceptionEventArgs e){uiError=e.Exception;};
+        Application.ThreadException+=capture;
+        try {
+            await WaitFor(()=>current!=null&&current.ready&&current.tracks.Length>0,60,"Playlist did not load.");
+            int index=Array.FindIndex(current.tracks,t=>t.id=="02a02fa7-5072-4cc6-a97c-3ef6835658da");if(index<0)index=0;
+            await Run("start("+index+")");
+            await WaitFor(()=>current.track!=null&&current.track.playing&&current.track.position>0.3,30,"Audio did not start.");
+            await OpenCover();
+            await WaitCover(m=>m.ContainsKey("frames"),20,"Cover did not initialize.");
+            await Task.Delay(1500);
+            if(await coverWindow.Script("!document.getElementById('card').hidden")!="true")throw new Exception("Cover did not display the current song.");
+            settings.lightTheme=false;ApplyTheme();coverWindow.ControlsCollapsed=false;
+            await coverWindow.CaptureWindowPreview(Path.Combine(qaDirectory,"cover-night-expanded.png"));
+            using(var bitmap=new Bitmap(Width,Height)){DrawToBitmap(bitmap,new Rectangle(Point.Empty,Size));bitmap.Save(Path.Combine(qaDirectory,"main-night.png"));}
+            await ToggleCoverDock();await ToggleCoverDock();
+            string trackId=current.track.id;double position=current.track.position;
+            WindowState=FormWindowState.Minimized;await Task.Delay(2200);await Poll();
+            if(uiError!=null)throw uiError;
+            if(!coverWindow.Visible||current.track.id!=trackId||!current.track.playing||current.track.position<=position)throw new Exception("Detached cover or playback did not continue with the main window minimized.");
+            checks.Add("Detached Cover remains visible and real audio advances while main is minimized");
+            WindowState=FormWindowState.Normal;await Task.Delay(400);
+            settings.lightTheme=true;ApplyTheme();
+            await coverWindow.CaptureWindowPreview(Path.Combine(qaDirectory,"cover-light-expanded.png"));
+            using(var bitmap=new Bitmap(Width,Height)){DrawToBitmap(bitmap,new Rectangle(Point.Empty,Size));bitmap.Save(Path.Combine(qaDirectory,"main-light.png"));}
+            coverWindow.ControlsCollapsed=true;coverWindow.Size=new Size(300,360);await Task.Delay(2400);
+            await coverWindow.CaptureWindowPreview(Path.Combine(qaDirectory,"cover-light-collapsed.png"));
+            await Poll();
+            if(uiError!=null||current.track.id!=trackId||!current.track.playing)throw new Exception("Playback failed during window appearance changes.",uiError);
+            checks.Add("Theme and collapsed 300 x 360 Cover display real song data without stopping audio");
+            var before=await CoverMetrics();await Task.Delay(2200);var after=await CoverMetrics();
+            if(current.track.media!=null&&!String.IsNullOrEmpty(current.track.media.video)) {
+                if(Convert.ToInt32(after["frames"])<=Convert.ToInt32(before["frames"]))throw new Exception("Cover video did not advance after collapse.");
+                checks.Add("Real cover video frames advance after collapse and resize");
+            }
+            receipt=new {ok=true,version="0.7.7",checks=checks,before=before,after=after};
+        } catch(Exception error){receipt=new {ok=false,version="0.7.7",error=error.ToString(),checks=checks};}
+        finally {
+            Application.ThreadException-=capture;WindowState=FormWindowState.Normal;
+            settings.lightTheme=oldTheme;ApplyTheme();
+            if(coverWindow!=null)coverWindow.ControlsCollapsed=oldFold;
+            settings.coverDocked=oldDock;Save();
+        }
+        await Run("pause()");if(web.CoreWebView2!=null)web.CoreWebView2.IsMuted=false;
+        File.WriteAllText(Path.Combine(qaDirectory,"window-qa.json"),json.Serialize(receipt),new UTF8Encoding(false));
+    }
+    async Task VerifyCoverFade() {
+        Directory.CreateDirectory(qaDirectory);
+        try {
+            await WaitFor(()=>current!=null&&current.track!=null&&current.track.playing&&current.track.position>.3,60,"Real playback did not start.");
+            await OpenCover();
+            await WaitCover(m=>!Convert.ToBoolean(m["displayError"]),20,"Cover did not initialize.");
+            DateTime deadline=DateTime.UtcNow.AddSeconds(25);
+            while(DateTime.UtcNow<deadline&&await coverWindow.Script("!!((!document.getElementById('motion').hidden&&document.getElementById('motion').readyState>=2)||(!document.getElementById('cover').hidden&&document.getElementById('cover').naturalWidth>0))")!="true")await Task.Delay(200);
+            await Task.Delay(800);
+            var before=await CoverMetrics();string oldId=current.track.id;
+            await coverWindow.CapturePreview(Path.Combine(qaDirectory,"fade-before.png"));
+            await Run("move(1)");
+            bool captured=false;deadline=DateTime.UtcNow.AddSeconds(35);
+            while(DateTime.UtcNow<deadline) {
+                var sample=await CoverMetrics();
+                if(Convert.ToBoolean(sample["artFading"])) {await Task.Delay(180);await coverWindow.CapturePreview(Path.Combine(qaDirectory,"fade-middle.png"));captured=true;break;}
+                await Task.Delay(50);
+            }
+            await WaitFor(()=>current.track!=null&&current.track.id!=oldId&&current.track.playing&&current.track.position>.3&&current.track.media!=null&&current.track.media.id==current.track.id&&current.track.media.lyricsStatus=="ready",40,"Next track playback or lyrics did not recover.");
+            await WaitCover(m=>!Convert.ToBoolean(m["artFading"])&&!Convert.ToBoolean(m["artWaiting"]),12,"Cover fade did not finish.");
+            var after=await CoverMetrics();
+            if(!captured||Convert.ToInt32(after["artTransitions"])<=Convert.ToInt32(before["artTransitions"])||Convert.ToBoolean(after["displayError"]))throw new Exception("Real artwork transition was not observed.");
+            double position=current.track.position;await Task.Delay(1000);await Poll();
+            if(!current.track.playing||current.track.position<=position)throw new Exception("Audio did not continue after the fade.");
+            await coverWindow.CapturePreview(Path.Combine(qaDirectory,"fade-after.png"));
+            File.WriteAllText(Path.Combine(qaDirectory,"cover-fade-qa.json"),json.Serialize(new {ok=true,version="0.7.8",fadeMilliseconds=600,realTrackChanged=true,intermediateFrameCaptured=captured,audioContinues=true,lyricsReady=true,lineCount=current.track.media.lines.Length,before=before,after=after}),new UTF8Encoding(false));
+        } catch(Exception error) {File.WriteAllText(Path.Combine(qaDirectory,"cover-fade-qa.json"),json.Serialize(new {ok=false,error=error.ToString()}),new UTF8Encoding(false));}
     }
     async Task VerifyCover() {
         Directory.CreateDirectory(qaDirectory);
@@ -646,7 +1167,7 @@ public class PlayerForm : Form {
         }catch(Exception error){receipt=new {ok=false,error=error.ToString(),checks=checks,resizeChecks=resizeChecks,state=current};}
         finally{Application.ThreadException-=capture;}
         await Run("pause()");settingsDirectory=data;settings=LoadSettings();saving=true;
-        try{playlists.Items.Clear();foreach(PlaylistEntry entry in settings.playlists)playlists.Items.Add(entry);int selected=settings.playlists.FindIndex(p=>p.Url==settings.selected);playlists.SelectedIndex=selected>=0?selected:playlists.Items.Count>0?0:-1;RefreshModeControls();volume.Value=(int)(settings.volume*100);}finally{saving=false;}
+        try{playlists.Items.Clear();foreach(PlaylistEntry entry in settings.playlists)playlists.Items.Add(entry);int selected=settings.playlists.FindIndex(p=>p.Url==settings.selected);playlists.SelectedIndex=selected>=0?selected:playlists.Items.Count>0?0:-1;RefreshModeControls();RefreshVolumeControls();}finally{saving=false;}
         await NavigateSelected();web.CoreWebView2.IsMuted=false;
         File.WriteAllText(Path.Combine(qaDirectory,"live-qa.json"),json.Serialize(receipt),new UTF8Encoding(false));
     }
@@ -694,34 +1215,34 @@ public class PlayerForm : Form {
         string original=File.Exists(userSettingsPath)?File.ReadAllText(userSettingsPath,Encoding.UTF8):null;
         object receipt=null;
         try {
-            if(NormalizeUrl("https://example.com/playlist/2d25e0a1-e4e0-44ec-804a-568f0fdb409b")!=null||NormalizeUrl("https://suno.com/song/2d25e0a1-e4e0-44ec-804a-568f0fdb409b")!=null) throw new Exception("URLの種類を判別できません。");
-            await RegisterPlaylist(DefaultUrl);
+            if(NormalizeUrl("https://example.com/playlist/2d25a0e5-320a-4ec3-ae4c-ec42fff8b54f")!=null||NormalizeUrl("https://suno.com/song/2d25a0e5-320a-4ec3-ae4c-ec42fff8b54f")!=null) throw new Exception("URLの種類を判別できません。");
+            await RegisterPlaylist(VerificationPlaylistUrl);
             await WaitFor(()=>current!=null&&current.ready,90,"登録したURLの曲一覧を取得できませんでした。");
             int count=current.tracks.Length;
             await Run("start(0)");
             await WaitFor(()=>current.track!=null&&current.track.playing&&current.track.position>0.5&&cover.Image!=null,30,"登録したプレイリストの再生を確認できませんでした。");
             double before=current.track.position;
-            bool duplicate=await RegisterPlaylist("  https://www.suno.com/playlist/2d25e0a1-e4e0-44ec-804a-568f0fdb409b/?share=test  ");
+            bool duplicate=await RegisterPlaylist("  https://www.suno.com/playlist/2d25a0e5-320a-4ec3-ae4c-ec42fff8b54f/?share=test  ");
             await Poll();
             if(duplicate||settings.playlists.Count!=1||current.track.position<before||!current.track.playing) throw new Exception("重複登録で再生状態が変わりました。");
             initialized=false;
             try {
                 await RegisterPlaylist("https://suno.com/playlist/11111111-1111-1111-1111-111111111111");
                 await RemoveSelectedPlaylist(false);
-                if(settings.playlists.Count!=1||playlists.SelectedItem.Url!=DefaultUrl) throw new Exception("残った登録の選択が正しくありません。");
+                if(settings.playlists.Count!=1||playlists.SelectedItem.Url!=VerificationPlaylistUrl) throw new Exception("残った登録の選択が正しくありません。");
             } finally {initialized=true;}
             await RemoveSelectedPlaylist(false);
             DateTime blankDeadline=DateTime.UtcNow.AddSeconds(10);
             while(DateTime.UtcNow<blankDeadline&&web.Source.ToString()!="about:blank") await Task.Delay(200);
             if(web.Source.ToString()!="about:blank"||LoadSettings().playlists.Count!=0||settings.selected!=null||remove.Enabled||play.Enabled||publicState!="{\"connected\":false,\"track\":null}") throw new Exception("最後の登録の削除と停止を確認できませんでした。");
             using(Bitmap bitmap=new Bitmap(Width,Height)) {DrawToBitmap(bitmap,new Rectangle(Point.Empty,Size));bitmap.Save(Path.Combine(qaDirectory,"empty-library.png"),System.Drawing.Imaging.ImageFormat.Png);}
-            await RegisterPlaylist(DefaultUrl);
+            await RegisterPlaylist(VerificationPlaylistUrl);
             await WaitFor(()=>current!=null&&current.ready&&current.tracks.Length==count,60,"空の一覧へ再登録できませんでした。");
             await Run("start(0)");await WaitFor(()=>current.track!=null&&current.track.playing&&cover.Image!=null,30,"再登録した曲を再生できませんでした。");
             await Run("pause()");await WaitFor(()=>!current.track.playing,5,"一時停止できませんでした。");
             using(Bitmap bitmap=new Bitmap(Width,Height)) {DrawToBitmap(bitmap,new Rectangle(Point.Empty,Size));bitmap.Save(Path.Combine(qaDirectory,"player-with-icon.png"),System.Drawing.Imaging.ImageFormat.Png);}
             if(original!=null&&File.ReadAllText(userSettingsPath,Encoding.UTF8)!=original) throw new Exception("利用中の設定が変更されました。");
-            receipt=new {ok=true,version="0.5.0",verifiedAt=DateTime.UtcNow.ToString("o"),count=count,iconLoaded=Icon!=null,checks=new string[]{"real playlist URL loads 17 tracks and plays","invalid URL kinds rejected","normalized duplicate does not interrupt playback","selected registration removal keeps remaining registration","last removal unloads audio and clears OBS state","empty list persists through settings reload","re-register after empty list loads and plays","user registration file remains unchanged"}};
+            receipt=new {ok=true,version="0.5.0",verifiedAt=DateTime.UtcNow.ToString("o"),count=count,iconLoaded=Icon!=null,checks=new string[]{"public playlist URL loads and plays","invalid URL kinds rejected","normalized duplicate does not interrupt playback","selected registration removal keeps remaining registration","last removal unloads audio and clears OBS state","empty list persists through settings reload","re-register after empty list loads and plays","user registration file remains unchanged"}};
         } catch(Exception error) {receipt=new {ok=false,error=error.Message};}
         // The test uses separate registration settings and returns the running app to the user's settings.
         await Run("pause()");settingsDirectory=data;settings=LoadSettings();saving=true;
@@ -729,7 +1250,7 @@ public class PlayerForm : Form {
             playlists.Items.Clear();foreach(PlaylistEntry entry in settings.playlists)playlists.Items.Add(entry);
             int selected=settings.playlists.FindIndex(p=>p.Url==settings.selected);
             playlists.SelectedIndex=selected>=0?selected:playlists.Items.Count>0?0:-1;
-            RefreshModeControls();volume.Value=(int)(settings.volume*100);
+            RefreshModeControls();RefreshVolumeControls();
         } finally {saving=false;}
         await NavigateSelected();web.CoreWebView2.IsMuted=false;
         File.WriteAllText(Path.Combine(qaDirectory,"library-qa.json"),json.Serialize(receipt),new UTF8Encoding(false));
@@ -770,7 +1291,7 @@ public class PlayerForm : Form {
         } catch(Exception error) { failure=error; }
         if(failure!=null) {
             await Run("pause()"); if(web.CoreWebView2!=null) web.CoreWebView2.IsMuted=false;
-            WriteCheck(new {ok=false,error=failure.Message,state=current}); status.Text=failure.Message; site.Show(); site.WindowState=FormWindowState.Normal;
+            WriteCheck(new {ok=false,error=failure.Message,state=current}); status.Text=failure.Message;ShowSunoForLogin();
         }
     }
     void WriteCheck(object result) { if(qaDirectory!=null) { Directory.CreateDirectory(qaDirectory); File.WriteAllText(Path.Combine(qaDirectory,"standalone-qa.json"),json.Serialize(result),new UTF8Encoding(false)); } }

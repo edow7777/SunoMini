@@ -6,8 +6,10 @@ html,body{margin:0;width:100%;height:100%;overflow:hidden;background:transparent
 #card{position:relative;isolation:isolate;margin:12px;width:calc(100% - 24px);height:calc(100% - 24px);border-radius:24px;overflow:hidden;background:#171e22;box-shadow:inset 0 0 0 1px #ffffff25}
 .art,.shade{position:absolute;inset:0;z-index:-2}
 .art{background:radial-gradient(ellipse at 75% 20%,#314b40,transparent 70%),#171e22}
-.art img,.art video{width:100%;height:100%;object-fit:cover;object-position:center}
+.art img,.art video,.art canvas{width:100%;height:100%;object-fit:cover;object-position:center}
 .art video{position:absolute;inset:0}
+.art canvas{position:absolute;inset:0;pointer-events:none}
+#motion{opacity:0;transition:opacity .6s ease}
 .shade{z-index:-1;background:linear-gradient(180deg,#050b1359,transparent 25%,#0a101840 40%,#080f19cc 73%,#091017f5 100%)}
 header{position:absolute;top:25px;left:25px;right:25px;display:flex;align-items:center;justify-content:space-between;gap:12px;text-shadow:0 1px 6px #0008}
 .logo{font-size:10px;letter-spacing:2px;font-weight:700;display:flex;align-items:center;gap:8px}
@@ -25,3 +27,16 @@ h1{font-size:clamp(17px,4.7vw,23px);line-height:1.4;letter-spacing:.02em;margin:
 footer{margin-top:22px}.timeline{height:2px;background:#e7f5eb30;overflow:hidden;border-radius:2px}#progress{height:100%;width:0;background:var(--mint)}
 .clock{display:flex;justify-content:space-between;margin-top:10px;font-size:9px;letter-spacing:.1em;font-variant-numeric:tabular-nums;color:#e1eee5a6}
 @media(max-height:540px){.lyrics{min-height:110px;gap:8px;margin-bottom:16px}#previous{display:none}.details{padding-top:13px}.content{bottom:18px}footer{margin-top:16px}#current{font-size:clamp(18px,5.8vw,27px)}}
+@media(max-height:320px){
+  header{top:14px;left:16px;right:16px}.logo{font-size:8px;letter-spacing:1px}#state{font-size:7px;letter-spacing:.7px}
+  .content{left:16px;right:16px;bottom:12px}.lyrics{min-height:0;gap:0;margin-bottom:12px}
+  #previous,#next{display:none}#current{font-size:clamp(14px,5vw,18px);line-height:1.4;min-height:0;max-height:2.8em}
+  #message{font-size:10px;line-height:1.4;min-height:0}#message:empty{display:none}
+  .details{padding-top:10px}#artist{font-size:9px;margin-bottom:5px}h1{font-size:clamp(12px,4.7vw,16px);line-height:1.3}
+  footer{margin-top:12px}.clock{margin-top:7px;font-size:8px}
+  .shade{background:linear-gradient(180deg,#050b1340,#091017a6 45%,#091017f5)}
+}
+[hidden] { display: none !important; }
+.connection { position: absolute; z-index: 5; inset: auto 12px 12px; padding: 12px 16px; border-radius: 12px; background: rgba(19, 23, 30, .94); color: #eee; font: 14px/1.6 sans-serif; }
+.connection p { margin: 0; }
+.connection button { margin-top: 8px; padding: 5px 12px; border: 1px solid #6c778b; border-radius: 6px; background: #283345; color: #fff; cursor: pointer; }

@@ -1,6 +1,6 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../player-bridge.js'),'utf8');
-function harness(count=4) {
+function harness(count=4, album=false, japanese=false) {
   const ids=Array.from({length:count},(_,i)=>`00000000-0000-4000-8000-${String(i+1).padStart(12,'0')}`);
   let selected=-1,time=0,delayed=false,pending=-1,blocked=-1,now=0,visible=count,seed=42,dropped=0,listPresent=true;
   const listeners={},clicks=[],media={duration:200,volume:1,ended:false,paused:true,
@@ -10,15 +10,22 @@ function harness(count=4) {
   const rows=ids.map((id,index)=>{const link={href:'https://suno.com/song/'+id,textContent:'Track '+index,closest:()=>rows[index]};return {
     innerText:'Track '+index+'\n3:20\n',scrollIntoView(){},querySelector(s){
       if(s==='a[href^="/song/"]')return link;
-      if(s==='img')return {getAttribute:()=>'',src:''};
-      if(s==='a[href^="/@"]')return {textContent:'Artist'};
-      if(s==='[aria-label^="Play "]')return {getAttribute:()=>index===blocked?'true':null,click(){clicks.push(index);if(dropped>0){dropped--;return;}if(delayed)pending=index;else activate(index);}};
+      if(s==='img')return album?null:{getAttribute:()=>'',src:''};
+      if(s==='a[href^="/@"]')return album?null:{textContent:'Artist'};
+      if(s===(japanese?'button[aria-label$="を再生"]':'[aria-label^="Play "]'))return {getAttribute:()=>index===blocked?'true':null,click(){clicks.push(index);if(dropped>0){dropped--;return;}if(delayed)pending=index;else activate(index);}};
     }};});
   const list={getAttribute:()=>String(count),querySelectorAll:()=>rows.slice(0,visible)};
-  const location={hostname:'suno.com',pathname:'/playlist/test',href:'https://suno.com/playlist/test'};
+  const location={hostname:'suno.com',pathname:album?'/album/test':'/playlist/test',href:'https://suno.com/playlist/test'};
   const document={addEventListener:(name,fn)=>listeners[name]=fn,querySelector(s){
     if(s==='audio#active-audio-play')return selected<0?null:media;
     if(s==='main h1')return {textContent:'Queue test'};
+    if(s==='main img[alt]')return album?{src:'https://cdn2.suno.ai/album.jpeg'}:null;
+    if(s==='main a[href^="/@"]:not(:has(img))')return album?{textContent:'Album Artist'}:null;
+    if(s==='a[aria-label^="プレイバー："][href*="/song/"]'&&japanese)return selected<0?null:{textContent:'Track '+selected,getAttribute:()=>'/song/'+ids[selected]};
+    if(s==='a[aria-label^="プレイバー："][href^="/@"]'&&japanese)return {textContent:'Artist'};
+    if(s.includes('プレイバー：再生ボタン')&&japanese)return media.paused?{click:()=>media.play()}:null;
+    if(s.includes('プレイバー：一時停止ボタン')&&japanese)return !media.paused?{click:()=>media.pause()}:null;
+    if(japanese&&s.includes('Playbar:'))return null;
     if(s.includes('Playbar: Title for '))return selected<0?null:{getAttribute:()=>'/song/'+ids[selected]};
     if(s.includes('Playbar: Artist for '))return {textContent:'Artist'};
     if(s.includes('Playbar: Play button'))return media.paused?{click:()=>media.play()}:null;
@@ -27,7 +34,7 @@ function harness(count=4) {
   },querySelectorAll(s){
     if(s==='main ul[aria-label]')return listPresent?[list]:[];
     if(s==='main ul a[href^="/song/"]')return listPresent?rows.slice(0,visible).map(row=>row.querySelector('a[href^="/song/"]')):[];
-    if(s.includes('Playbar: Title for '))return [{textContent:'Track '+selected}];
+    if(s.includes('Playbar: Title for '))return japanese?[]:[{textContent:'Track '+selected}];
     return [];
   }};
   const math=Object.create(Math);math.random=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/2**32;};
@@ -37,7 +44,8 @@ function harness(count=4) {
     async flush(){for(let i=0;i<4;i++)await Promise.resolve();app.state();},list(present){listPresent=present;},drop(n){dropped=n;},delay(value){delayed=value;},complete(){activate(pending);},block(i){blocked=i;},visible(n){visible=n;},advance(ms){now+=ms;},external(i){activate(i);}};
 }
   const checks=[];async function test(name,fn){await fn();checks.push(name);}
-(async()=>{
+module.exports={harness};
+if(require.main===module)(async()=>{
   await test('same-playlist DOM replacement preserves queue and deferred start; new navigation clears it',async()=>{
     const h=harness();h.app.state();h.list(false);assert.equal(h.app.state().ready,true);assert.equal(h.app.start(2),true);h.list(true);h.advance(1200);await h.flush();assert.equal(h.selected(),2);
     h.list(false);h.location.pathname='/playlist/new';assert.equal(h.app.state().ready,false);assert.equal(h.app.state().tracks.length,0);
