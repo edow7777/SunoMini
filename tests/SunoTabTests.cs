@@ -26,17 +26,24 @@ static class SunoTabTests {
     static void Dock(PlayerForm form){((Task)Call(form,"ToggleCoverDock")).GetAwaiter().GetResult();Flush();}
     static void Capture(PlayerForm form,string path){using(var bitmap=new Bitmap(form.Width,form.Height)){form.DrawToBitmap(bitmap,new Rectangle(Point.Empty,form.Size));bitmap.Save(path);}}
     static void LoginNoticeFits(PlayerForm form,string layout) {
-        var notice=Get<Label>(form,"sunoLoginNotice");var action=Get<Button>(form,"sunoLoginAction");
-        var measured=TextRenderer.MeasureText(notice.Text,notice.Font,Size.Empty,TextFormatFlags.SingleLine|TextFormatFlags.NoPadding);
-        Check(notice.Visible&&action.Visible&&measured.Width<=notice.Width&&measured.Height<=notice.Height&&
-            Get<Control>(form,"status").Bottom<notice.Top&&notice.Right<action.Left&&action.Bottom<Get<Control>(form,"cover").Top&&
-            form.ClientRectangle.Contains(notice.Bounds)&&form.ClientRectangle.Contains(action.Bounds),layout+" notice text and action fit between status and cover");
+        var action=Get<Button>(form,"sunoLoginAction");
+        var measured=TextRenderer.MeasureText(action.Text,action.Font,Size.Empty,TextFormatFlags.SingleLine);
+        Check(action.Visible&&measured.Width<=action.Width-8&&measured.Height<=action.Height-4&&
+            Get<Control>(form,"status").Bottom<action.Top&&action.Bottom<Get<Control>(form,"title").Top&&
+            form.ClientRectangle.Contains(action.Bounds),layout+" actionable login warning fits above track details");
     }
     static void HeaderFits(PlayerForm form) {
-        Control[] common={Get<Control>(form,"onTop"),Get<Control>(form,"theme"),Get<Control>(form,"minimize"),Get<Control>(form,"close"),Get<Control>(form,"playerTab"),Get<Control>(form,"sunoTab")};
+        Control[] common={Get<Control>(form,"onTop"),Get<Control>(form,"theme"),Get<Control>(form,"minimize"),Get<Control>(form,"close"),Get<Control>(form,"playerTab"),Get<Control>(form,"sunoTab"),Get<Control>(form,"lyricsSettings")};
         for(int i=0;i<common.Length;i++) {
             Check(common[i].Visible&&common[i].Left>=0&&common[i].Right<=form.ClientSize.Width,"common header/tab control fits");
             for(int j=0;j<i;j++)Check(!common[i].Bounds.IntersectsWith(common[j].Bounds),"common controls do not overlap");
+        }
+    }
+    static void PlayerActionsFit(PlayerForm form,string layout) {
+        Control volume=Get<Control>(form,"volumeControls");
+        foreach(string name in new[]{"coverActions","copyObs"}) {
+            Control action=Get<Control>(form,name);
+            Check(action.Visible&&volume.Bottom<action.Top&&form.ClientRectangle.Contains(action.Bounds),layout+" action "+name+" fits below volume");
         }
     }
     [STAThread]static int Main() {
@@ -58,34 +65,35 @@ static class SunoTabTests {
                 Check(web.GetType().GetProperty("CoreWebView2").GetValue(web,null)==null,"native tests have no initialized browser environment");
                 Rectangle originalTracks=Get<Control>(form,"tracks").Bounds;Size originalSize=form.ClientSize;
                 Capture(form,"suno-tabs-player.png");
-                var notice=Get<Label>(form,"sunoLoginNotice");var loginAction=Get<Button>(form,"sunoLoginAction");
+                var loginAction=Get<Button>(form,"sunoLoginAction");
                 var picker=Get<Control>(form,"playlists");
                 state.playlistUrl=((PlaylistEntry)picker.GetType().GetProperty("SelectedItem").GetValue(picker,null)).Url;
                 var loginState=new Snapshot{playlistUrl=state.playlistUrl,sunoLoginState="signed-out"};
                 bool? previousConsent=settings.officialLyricsConsent;settings.officialLyricsConsent=false;
-                Check(!notice.Visible&&!loginAction.Visible,"unknown login state leaves both controls hidden");
-                Check((bool)Call(form,"ApplyPlaybackSnapshot",loginState)&&notice.Text.Contains("未ログイン")&&!site.Visible,"guest warning appears before playback and without lyrics consent");
+                Check(!loginAction.Visible,"unknown login state leaves the warning hidden");
+                Check((bool)Call(form,"ApplyPlaybackSnapshot",loginState)&&loginAction.Text.Contains("未ログイン")&&!site.Visible,"guest warning appears before playback and without lyrics consent");
+                Check(Get<Label>(form,"time").Text=="0:00  /  0:00"&&(int)Get<Control>(form,"seek").GetType().GetProperty("Value").GetValue(Get<Control>(form,"seek"),null)==0,"a no-track snapshot clears stale playback time and seek position");
                 loginState.ready=true;loginState.tracks=state.tracks;
                 Call(form,"ApplyPlaybackSnapshot",loginState);
-                Check(Get<Label>(form,"status").Text.Contains("曲一覧を取得済み")&&notice.Visible&&notice.Text.Contains("未ログイン"),"ready playlist reports track list availability alongside the guest warning");
+                Check(Get<Label>(form,"status").Text=="1曲"&&loginAction.Visible&&loginAction.Text.Contains("未ログイン"),"ready playlist reports available tracks alongside the guest warning");
                 LoginNoticeFits(form,"expanded guest");
-                Check(loginAction.TabStop&&loginAction.AccessibleName=="SUNO画面でログイン"&&loginAction.AccessibleDescription==notice.Text,"warning provides a keyboard-accessible SUNO login action");
+                Check(loginAction.TabStop&&loginAction.AccessibleName.Contains("未ログイン")&&loginAction.AccessibleName.EndsWith("ログイン"),"warning provides a keyboard-accessible SUNO login action");
                 Check(!Get<string>(form,"publicState").Contains("sunoLoginState"),"guest status is absent from OBS output");
                 loginAction.PerformClick();Flush();
-                Check(site.Visible&&!notice.Visible&&!loginAction.Visible&&web.Parent==parent&&web.Handle==handle,"login action shows the same official SUNO tab");
-                Tab(form,false);Check(notice.Visible&&loginAction.Visible,"returning to player preserves the fresh guest warning");
+                Check(site.Visible&&!loginAction.Visible&&web.Parent==parent&&web.Handle==handle,"login action shows the same official SUNO tab");
+                Tab(form,false);Check(loginAction.Visible,"returning to player preserves the fresh guest warning");
                 loginState.sunoLoginState="playback-limited";
                 Call(form,"ApplyPlaybackSnapshot",loginState);
-                Check(notice.Text.Contains("再生を続ける")&&!site.Visible,"playback gate changes warning without selecting a different tab");
+                Check(loginAction.Text.Contains("再生を続ける")&&!site.Visible,"playback gate changes warning without selecting a different tab");
                 LoginNoticeFits(form,"expanded playback gate");
                 Capture(form,"suno-tabs-login-notice.png");
                 loginState.playlistUrl="https://suno.com/sign-in";
-                Check(!(bool)Call(form,"ApplyPlaybackSnapshot",loginState)&&Get<Snapshot>(form,"current")==null&&notice.Visible,"official page can report login status without becoming the selected playable queue");
+                Check(!(bool)Call(form,"ApplyPlaybackSnapshot",loginState)&&Get<Snapshot>(form,"current")==null&&loginAction.Visible,"official page can report login status without becoming the selected playable queue");
                 Call(form,"ApplyPlaybackSnapshot",(object)null);
-                Check(!notice.Visible&&!loginAction.Visible,"missing playback poll clears the old warning");
+                Check(!loginAction.Visible,"missing playback poll clears the old warning");
                 loginState.playlistUrl=state.playlistUrl;Call(form,"ApplyPlaybackSnapshot",loginState);
                 Call(form,"ApplyPlaybackSnapshot",state);
-                Check(!notice.Visible&&!loginAction.Visible,"recovered snapshot clears the old warning");
+                Check(!loginAction.Visible,"recovered snapshot clears the old warning");
                 settings.officialLyricsConsent=previousConsent;
                 for(int cycle=0;cycle<4;cycle++) {
                     Tab(form,true);Check(site.Visible&&!Get<Control>(form,"tracks").Visible&&!Get<Control>(form,"play").Visible,"SUNO page hides player controls");
@@ -100,15 +108,20 @@ static class SunoTabTests {
                 Check(typeof(CoverWindow).GetEvent("RetryLyricsRequested")==null&&typeof(PlayerForm).GetMethod("RetryLyrics",F)==null,"app exposes no manual lyrics fetch");
                 Call(form,"ShowSunoPage");Check(Get<bool>(form,"sunoTabSelected")&&site.Visible,"SUNO action selects the existing embedded SUNO page");
                 HeaderFits(form);form.ClientSize=form.MinimumSize;Flush();HeaderFits(form);Capture(form,"suno-tabs-minimum.png");
-                Check(site.Width==form.ClientSize.Width-48&&site.Height>=600,"minimum expanded SUNO page remains usable");
+                Check(site.Width==form.ClientSize.Width-32&&site.Height>=460,"minimum expanded SUNO page remains usable");
                 Tab(form,false);Get<Button>(form,"compact").PerformClick();Flush();Check(Get<bool>(form,"compactMode"),"compact mode remains selectable");
-                Size compactSize=form.ClientSize;Rectangle compactVolume=Get<Control>(form,"volumeControls").Bounds;
-                Tab(form,true);HeaderFits(form);Check(site.Height>=450,"compact SUNO page remains usable");Tab(form,false);
-                Check(Get<bool>(form,"compactMode")&&form.ClientSize==compactSize&&!Get<Control>(form,"tracks").Visible&&Get<Control>(form,"volumeControls").Bounds==compactVolume,"compact layout returns exactly without expanding queue");
+                Size compactSize=form.ClientSize;Rectangle compactBounds=form.Bounds;Rectangle compactVolume=Get<Control>(form,"volumeControls").Bounds;
+                Check(compactSize.Width<=480&&compactSize.Height<=390&&settings.compactPlayer,"compact mode uses a smaller footprint and saves the user's choice");
+                PlayerActionsFit(form,"compact");
+                Tab(form,true);HeaderFits(form);Check(site.Width>=560&&site.Height>=450&&form.ClientRectangle.Contains(site.Bounds),"compact SUNO page expands to a usable viewport");Tab(form,false);
+                Check(Get<bool>(form,"compactMode")&&form.Bounds==compactBounds&&!Get<Control>(form,"tracks").Visible&&Get<Control>(form,"volumeControls").Bounds==compactVolume,"compact layout returns to exact bounds without expanding queue");
                 Call(form,"ApplyPlaybackSnapshot",loginState);LoginNoticeFits(form,"compact playback gate");
+                PlayerActionsFit(form,"compact playback gate");
                 Call(form,"EnsureCoverWindow");var cover=Get<CoverWindow>(form,"coverWindow");Field(cover,"initialization").SetValue(cover,Task.FromResult(0));cover.Show();Flush();Dock(form);
                 Size dockedSize=form.ClientSize;Control coverHost=Get<Control>(form,"coverHost");Control coverContent=Get<Control>(cover,"content");Control coverParent=coverContent.Parent;
                 LoginNoticeFits(form,"docked playback gate");
+                PlayerActionsFit(form,"docked playback gate");
+                Check(!Get<Control>(form,"cover").Visible&&settings.compactPlayer,"docked Cover supplies art and preserves the compact preference");
                 Call(form,"ApplyPlaybackSnapshot",state);
                 Check(Get<bool>(form,"coverDocked")&&coverHost.Visible,"docked cover visible on player tab");Capture(form,"suno-tabs-docked-player.png");
                 Tab(form,true);Check(!coverHost.Visible&&site.Width>Get<Control>(form,"tracks").Width,"SUNO page spans the hidden docked-cover area");HeaderFits(form);Capture(form,"suno-tabs-docked-browser.png");
@@ -119,15 +132,16 @@ static class SunoTabTests {
                 Check(Get<int>(form,"documentVersion")==documents&&Get<int>(form,"navigationVersion")==navigations&&ReferenceEquals(Get<Snapshot>(form,"current"),state),"tabs never navigate or replace current playback snapshot");
                 Check(settings.shuffle&&settings.repeatMode=="one"&&settings.volume==.025&&settings.lyricsEnabled,"tabs preserve playback modes volume and lyrics selection");
                 Check(new JavaScriptSerializer().Serialize(settings.playlists)==registrationBefore&&settings.selected==selectedBefore,"tabs preserve registrations and selected list");
-                Tab(form,false);Call(form,"ResetPlaybackBootstrap");state.track.position=0;
+                Tab(form,false);Call(form,"ResetPlaybackBootstrap");state.track.position=0;compactBounds=form.Bounds;
                 Call(form,"BeginPlaybackBootstrap");Check(site.Visible&&Get<bool>(form,"bootstrapOwnsTab"),"first transport reveals the same embedded SUNO page for rendering");
+                Check(form.Bounds==compactBounds&&site.Width>=560,"automatic compact bootstrap keeps the window in place with a stable browser layout");
                 Call(form,"ObservePlaybackActivation",state);Check(site.Visible&&!Get<bool>(form,"mediaActivated"),"unloaded zero-position audio does not finish bootstrap");
                 state.track.position=.2;Call(form,"ObservePlaybackActivation",state);Check(site.Visible,"sub-threshold position keeps bootstrap visible");
                 state.track.position=1;state.track.playing=false;Call(form,"ObservePlaybackActivation",state);Check(site.Visible,"paused media does not finish bootstrap");
                 state.track.playing=true;Call(form,"ObservePlaybackActivation",state);Check(!site.Visible&&Get<bool>(form,"mediaActivated")&&!Get<bool>(form,"bootstrapOwnsTab"),"advancing playback restores the automatically borrowed player tab");
                 Call(form,"BeginPlaybackBootstrap");Check(!site.Visible,"activated background playback does not reopen SUNO tab");
                 Call(form,"ResetPlaybackBootstrap");Call(form,"BeginPlaybackBootstrap");Tab(form,true);Call(form,"ObservePlaybackActivation",state);
-                Check(site.Visible&&!Get<bool>(form,"bootstrapOwnsTab"),"explicit SUNO click cancels automatic return even when SUNO is already visible");
+                Check(site.Visible&&!Get<bool>(form,"bootstrapOwnsTab")&&form.ClientRectangle.Contains(site.Bounds),"explicit SUNO click cancels automatic return and expands the browser even when already visible");
                 Tab(form,false);Call(form,"ResetPlaybackBootstrap");Call(form,"BeginPlaybackBootstrap");Tab(form,false);Call(form,"ObservePlaybackActivation",state);
                 Check(!site.Visible,"explicit player click remains selected when bootstrap completes");
                 Tab(form,true);Call(form,"ResetPlaybackBootstrap");Call(form,"BeginPlaybackBootstrap");Check(!Get<bool>(form,"bootstrapOwnsTab"),"already selected SUNO page is not borrowed by bootstrap");
@@ -139,6 +153,7 @@ static class SunoTabTests {
                 Call(form,"ResetPlaybackBootstrap");Check(!Get<bool>(form,"bootstrapOwnsTab")&&!Get<bool>(form,"mediaActivated"),"navigation reset discards old bootstrap ownership");
                 Check(web.Parent==parent&&web.Handle==handle,"bootstrap visibility never reparents or recreates playback WebView");
                 Check(web.GetType().GetProperty("CoreWebView2").GetValue(web,null)==null,"all lifecycle tests remain isolated from real browser/login");
+                Tab(form,false);Get<Button>(form,"compact").PerformClick();
                 settings.lightTheme=false;Call(form,"ApplyTheme");cover.Dispose();form.Close();
             }
             Console.WriteLine("SUNO tab tests: "+checks+" PASS");return 0;

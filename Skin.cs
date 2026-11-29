@@ -19,6 +19,25 @@ static class Skin {
     public static Color ActiveSurface {get{return IsLight?Color.FromArgb(221,240,229):Color.FromArgb(40,65,53);}}
     public static Color HoverSurface {get{return IsLight?Color.FromArgb(232,239,235):Color.FromArgb(44,53,57);}}
     public static Color ToggleOff {get{return IsLight?Color.FromArgb(210,219,214):Color.FromArgb(49,58,62);}}
+    sealed class MenuColors : ProfessionalColorTable {
+        public override Color ToolStripDropDownBackground {get{return Surface;}}
+        public override Color MenuItemSelected {get{return ActiveSurface;}}
+        public override Color MenuItemBorder {get{return Accent;}}
+        public override Color MenuBorder {get{return Edge;}}
+        public override Color ImageMarginGradientBegin {get{return Surface;}}
+        public override Color ImageMarginGradientMiddle {get{return Surface;}}
+        public override Color ImageMarginGradientEnd {get{return Surface;}}
+        public override Color SeparatorDark {get{return Edge;}}
+        public override Color SeparatorLight {get{return Surface;}}
+    }
+    public static ContextMenuStrip CreateMenu(bool showChecks=false) {
+        var menu=new ContextMenuStrip {
+            ShowImageMargin=false,ShowCheckMargin=showChecks,
+            Renderer=new ToolStripProfessionalRenderer(new MenuColors()){RoundedEdges=false}
+        };
+        menu.Opening+=delegate {menu.BackColor=Surface;menu.ForeColor=Ink;};
+        return menu;
+    }
     public static void SetTheme(bool light){IsLight=light;}
     static Color Translate(Color value) {
         for(int i=0;i<night.Length;i++)if(value.ToArgb()==night[i].ToArgb()||value.ToArgb()==day[i].ToArgb())return Palette[i];
@@ -63,7 +82,6 @@ static class Skin {
                 if(kind=="repeat-one") using(Font f=new Font("Segoe UI",7,FontStyle.Bold)) TextRenderer.DrawText(g,"1",f,new Rectangle((int)x-5,(int)y-6,10,12),color,TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.NoPadding);
             }
             else if(kind=="next"||kind=="previous") { float d=kind=="next"?1:-1; g.FillPolygon(b,new PointF[]{new PointF(x-5*d,y-6),new PointF(x-5*d,y+6),new PointF(x+3*d,y)}); g.DrawLine(p,x+6*d,y-6,x+6*d,y+6); }
-            else if(kind=="plus") { g.DrawLine(p,x-5,y,x+5,y); g.DrawLine(p,x,y-5,x,y+5); }
             else if(kind=="close") { g.DrawLine(p,x-4,y-4,x+4,y+4); g.DrawLine(p,x+4,y-4,x-4,y+4); }
             else if(kind=="minimize") g.DrawLine(p,x-5,y+2,x+5,y+2);
             else if(kind=="sun") {
@@ -73,7 +91,6 @@ static class Skin {
             else if(kind=="moon") {
                 using(GraphicsPath moon=new GraphicsPath()){moon.AddArc(x-8,y-8,16,16,60,270);moon.AddArc(x-1,y-8,10,13,260,-190);moon.CloseFigure();g.DrawPath(p,moon);}
             }
-            else if(kind=="compact"||kind=="expand") { g.DrawRectangle(p,x-6,y-5,12,10); g.DrawLine(p,x-5,y+1,x+5,y+1); }
             else if(kind=="chevron") g.DrawLines(p,new PointF[]{new PointF(x-4,y-2),new PointF(x,y+2),new PointF(x+4,y-2)});
             else if(kind=="brand") { Fill(g,new RectangleF(x-9,y-3,3,10),1.5f,color); Fill(g,new RectangleF(x-3,y-9,3,19),1.5f,color); Fill(g,new RectangleF(x+3,y-6,3,13),1.5f,color); Fill(g,new RectangleF(x+9,y-1,3,7),1.5f,color); }
         }
@@ -81,7 +98,7 @@ static class Skin {
 }
 
 class ModernButton : Button {
-    public string Glyph=""; public bool Primary,Active; bool hover,pressed;
+    public string Glyph=""; public bool Primary,Active,ShowsMenu; bool hover,pressed;
     public ModernButton() { SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer,true); FlatStyle=FlatStyle.Flat; FlatAppearance.BorderSize=0; Cursor=Cursors.Hand; }
     protected override void OnMouseEnter(EventArgs e) { hover=true; Invalidate(); base.OnMouseEnter(e); }
     protected override void OnMouseLeave(EventArgs e) { hover=false; pressed=false; Invalidate(); base.OnMouseLeave(e); }
@@ -89,16 +106,20 @@ class ModernButton : Button {
     protected override void OnMouseUp(MouseEventArgs e) { pressed=false; Invalidate(); base.OnMouseUp(e); }
     protected override void OnPaint(PaintEventArgs e) {
         Graphics g=e.Graphics; g.SmoothingMode=SmoothingMode.AntiAlias; g.Clear(Parent==null?Skin.Background:Parent.BackColor);
-        Color fill=Primary?Skin.Accent:Active?Skin.ActiveSurface:hover?Skin.HoverSurface:BackColor;
+        Color fill=!Enabled?Skin.Surface:Primary?Skin.Accent:Active?Skin.ActiveSurface:hover?Skin.HoverSurface:BackColor;
         if(pressed) fill=ControlPaint.Dark(fill,.1f);
-        Skin.Fill(g,new RectangleF(1,1,Width-2,Height-2),Primary?Height/2f:10,fill);
-        if(!Primary) Skin.Line(g,new RectangleF(1,1,Width-2,Height-2),10,Active||hover?Skin.Accent:Skin.Edge);
+        float radius=Primary?Height/2f:10;
+        var bounds=new RectangleF(1,1,Width-2,Height-2);
+        Skin.Fill(g,bounds,radius,fill);
+        if(!Primary||!Enabled)Skin.Line(g,bounds,radius,Enabled&&(Active||hover)?Skin.Accent:Skin.Edge);
         Color ink=!Enabled?Skin.Muted:Primary?Skin.PrimaryInk:ForeColor;
         if(Glyph!="") Skin.Glyph(g,Glyph,ClientRectangle,ink);
         else {
-            TextFormatFlags flags=TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis;
+            TextFormatFlags flags=TextFormatFlags.HorizontalCenter|TextFormatFlags.VerticalCenter|TextFormatFlags.EndEllipsis|TextFormatFlags.NoPrefix;
             if(!Text.Contains("\n"))flags|=TextFormatFlags.SingleLine;
-            TextRenderer.DrawText(g,Text,Font,new Rectangle(4,2,Width-8,Height-4),ink,flags);
+            int arrowSpace=ShowsMenu?16:0;
+            TextRenderer.DrawText(g,Text,Font,new Rectangle(4,2,Math.Max(1,Width-8-arrowSpace),Height-4),ink,flags);
+            if(ShowsMenu)Skin.Glyph(g,"chevron",new Rectangle(Width-21,0,14,Height),ink);
         }
         if(Focused&&ShowFocusCues) Skin.Line(g,new RectangleF(4,4,Width-8,Height-8),Primary?Height/2f:7,ink);
         if(Active&&Glyph!="") using(Brush dot=new SolidBrush(ink)) g.FillEllipse(dot,Width/2f-1.5f,Height-6,3,3);
@@ -143,6 +164,7 @@ class ModernSlider : Control {
         Skin.Fill(g,new RectangleF(6,y-1.5f,Width-12,3),1.5f,Skin.Edge);
         if(x>6)Skin.Fill(g,new RectangleF(6,y-1.5f,x-6,3),1.5f,Skin.Accent);
         if(hover||dragging||Focused||value>minimum)using(Brush b=new SolidBrush(Skin.Accent))g.FillEllipse(b,x-4,y-4,8,8);
+        if(Focused&&ShowFocusCues) ControlPaint.DrawFocusRectangle(g,new Rectangle(1,1,Width-2,Height-2),Skin.Ink,BackColor);
     }
 }
 
@@ -209,11 +231,12 @@ class ModernCover : PictureBox {
 
 class PlaylistPicker : Control {
     public readonly List<PlaylistEntry> Items=new List<PlaylistEntry>(); int selected=-1;
-    readonly ContextMenuStrip menu=new ContextMenuStrip{ShowImageMargin=false,ShowCheckMargin=false};
+    readonly ContextMenuStrip menu=Skin.CreateMenu(true);
     public event EventHandler SelectedIndexChanged;
     public int SelectedIndex {get{return selected;}set{if(selected==value){Invalidate();return;}selected=value;Invalidate();if(SelectedIndexChanged!=null)SelectedIndexChanged(this,EventArgs.Empty);}}
     public PlaylistEntry SelectedItem {get{return selected>=0&&selected<Items.Count?Items[selected]:null;}set{SelectedIndex=Items.IndexOf(value);}}
     public PlaylistPicker(){SetStyle(ControlStyles.UserPaint|ControlStyles.AllPaintingInWmPaint|ControlStyles.OptimizedDoubleBuffer|ControlStyles.Selectable,true);Cursor=Cursors.Hand;TabStop=true;AccessibleRole=AccessibleRole.ComboBox;}
+    protected override bool IsInputKey(Keys keyData){return (keyData&Keys.KeyCode)==Keys.Down||base.IsInputKey(keyData);}
     protected override void OnClick(EventArgs e){base.OnClick(e);Open();}
     protected override void OnKeyDown(KeyEventArgs e){if(e.KeyCode==Keys.Space||e.KeyCode==Keys.Enter||e.KeyCode==Keys.Down){e.Handled=true;Open();}base.OnKeyDown(e);}
     void Open(){

@@ -42,24 +42,36 @@ static class DockedControlsTests {
                     foreach(string name in new[]{"top","docking","previous","play","stop","next","shuffle","repeat"})
                         Check(!Get<Control>(cover,name).Visible,"docked hides cover "+name);
                     Check(!cover.VolumePanel.Visible&&Get<Control>(form,"volumeControls").Visible,"one visible volume and preset panel");
-                    Check(Get<Control>(cover,"lyrics").Visible&&Get<Control>(cover,"copy").Visible&&Get<Control>(cover,"suno").Visible,"cover-specific lyrics toggle, official page and OBS action remain");
-                    Check(Get<Control>(form,"stop").Visible&&!Get<Control>(form,"compact").Visible&&!Get<Control>(form,"showCover").Visible,"main stop replaces duplicate transport; inactive open/compact controls hidden");
-                    Check(Get<Control>(cover,"transport").Height==44&&Get<Control>(cover,"toolbar").Height==44,"docked controls release vertical space");
+                    Control lyrics=Get<Control>(cover,"lyrics"),suno=Get<Control>(cover,"suno");
+                    Check(lyrics.Visible&&suno.Visible,"cover-specific lyrics toggle and official page remain");
+                    var obs=Get<Button>(form,"copyObs");
+                    Check(!Get<Control>(cover,"copy").Visible&&obs.Visible&&obs.ContextMenuStrip.Items.Count==2&&
+                        (string)obs.ContextMenuStrip.Items[0].Tag==PlayerForm.CoverObsUrl,"main chooser provides the single square OBS action when docked");
+                    Check(Get<Control>(form,"stop").Visible&&!Get<Control>(form,"compact").Visible,"main stop replaces duplicate transport and compact control is hidden");
+                    Check(Get<Control>(form,"coverActions").Visible&&!Get<ToolStripMenuItem>(form,"openCoverItem").Available&&Get<ToolStripMenuItem>(form,"dockCoverItem").Text=="本体から分離","docked cover menu offers detach");
+                    var toolbar=Get<Control>(cover,"toolbar");
+                    var page=Get<Control>(cover,"visual");
+                    Check(lyrics.Parent==toolbar&&suno.Parent==toolbar&&toolbar.Height<=36&&!Get<Control>(cover,"transport").Visible,
+                        "docked lyrics controls share one toolbar");
+                    Check(page.Top==toolbar.Bottom&&page.Bottom==page.Parent.ClientSize.Height,"docked WebView fills the remaining pane");
                     mainTop.Checked=true;Check(form.TopMost&&!cover.TopMost,"single docked topmost toggle targets main window");
                     mainTop.Checked=false;Check(!form.TopMost,"single docked topmost toggle turns off");
                     form.ClientSize=form.MinimumSize;Application.DoEvents();
-                    Control copy=Get<Control>(cover,"copy"),suno=Get<Control>(cover,"suno");
-                    Check(!suno.Bounds.IntersectsWith(copy.Bounds)&&suno.Right<=suno.Parent.ClientSize.Width,"OBS and official page actions fit minimum docked width");
+                    Check(lyrics.Top==suno.Top&&lyrics.Left>=0&&!suno.Bounds.IntersectsWith(lyrics.Bounds)&&suno.Right<=toolbar.ClientSize.Width,
+                        "lyrics toggle and official page fit one row at minimum docked width");
                     Check(ReferenceEquals(visual,Get<object>(cover,"visual")),"docking preserves the same WebView control");
                     Check(Get<SavedSettings>(form,"settings").volume==volume,"docking does not change volume");
                     Dock(form);
                     Check(cover.Visible&&coverTop.Visible&&cover.TopMost,"detaching restores cover topmost preference");
-                    Check(Get<Control>(cover,"play").Visible&&cover.VolumePanel.Visible&&Get<Control>(cover,"suno").Visible&&Get<Control>(cover,"docking").Visible,"detaching restores full cover controls");
-                    Check(!Get<Control>(form,"stop").Visible&&Get<Control>(form,"compact").Visible&&Get<Control>(form,"showCover").Visible,"detaching restores main layout");
+                    Check(Get<Control>(cover,"play").Visible&&cover.VolumePanel.Visible&&Get<Control>(cover,"suno").Visible&&
+                        Get<Control>(cover,"docking").Visible&&Get<Control>(cover,"copy").Visible,"detaching restores full cover controls");
+                    Check(!Get<Control>(form,"stop").Visible&&Get<Control>(form,"compact").Visible&&Get<Control>(form,"coverActions").Visible,"detaching restores main layout");
+                    Check(Get<ToolStripMenuItem>(form,"openCoverItem").Available&&Get<ToolStripMenuItem>(form,"dockCoverItem").Text=="本体に合体","detached cover menu offers open and dock");
                 }
                 Get<Button>(form,"compact").PerformClick();Application.DoEvents();
                 Check(Get<bool>(form,"compactMode"),"compact before docking");Dock(form);Dock(form);
                 Check(Get<bool>(form,"compactMode"),"compact mode restored after dock round trip");
+                Get<Button>(form,"compact").PerformClick();
                 cover.Dispose();form.Close();
             }
             Console.WriteLine("Docked controls: "+passed+" PASS");return 0;

@@ -22,7 +22,7 @@ static class QueueUiTests {
             var state=new Snapshot{ready=true,playlistUrl="https://suno.com/album/"+id,playlistTitle="Album QA",tracks=new Track[]{new Track{id=id,title="ON Song · 元の順番",duration=181},new Track{id="off",title="OFF Song · Spaceで復帰",duration=209,enabled=false},new Track{id="third",title="ON Song · 3曲目",duration=246}},index=-1};
             typeof(PlayerForm).GetField("current",F).SetValue(form,state);Render(form);
             var list=(Control)Get(form,"tracks");var type=list.GetType();type.GetProperty("SelectedIndex").SetValue(list,1,null);
-            Check(((Button)Get(form,"play")).Enabled,"some ON allows play");Check(((Label)Get(form,"queueLabel")).Text=="ALBUM   /   2 ON · 1 OFF","album ON/OFF count");
+            Check(((Button)Get(form,"play")).Enabled,"some ON allows play");Check(((Label)Get(form,"status")).Text=="2曲 ON  ·  1曲 OFF","single queue ON/OFF count");
             int toggles=0,last=-1,doubles=0;Action<int> handler=delegate(int i){toggles++;last=i;};type.GetEvent("VisibilityRequested").AddEventHandler(list,handler);list.DoubleClick+=delegate{doubles++;};
             Call(list,"OnMouseDown",new MouseEventArgs(MouseButtons.Left,1,20,60,0));Call(list,"OnMouseClick",new MouseEventArgs(MouseButtons.Left,1,20,60,0));
             Check(toggles==1&&last==1,"OFF eye remains clickable at correct row");Call(list,"OnDoubleClick",EventArgs.Empty);Check(doubles==0,"eye double click cannot start song");

@@ -11,10 +11,11 @@ public sealed class VolumePreset {
 
 // Both windows edit the same application setting. No second audio output is created.
 public sealed class VolumeControls : UserControl {
+    public const int LayoutHeight=62;
     readonly ModernSlider slider=new ModernSlider();
     readonly NumericUpDown number=new NumericUpDown();
     readonly Label caption=new Label(),unit=new Label();
-    readonly ModernButton down=new ModernButton(),up=new ModernButton(),edit=new ModernButton();
+    readonly ModernButton edit=new ModernButton();
     readonly ModernButton[] presets={new ModernButton(),new ModernButton(),new ModernButton()};
     readonly ToolTip tips=new ToolTip();
     bool updating;
@@ -22,27 +23,26 @@ public sealed class VolumeControls : UserControl {
     public event Action<int> PresetRequested;
     public event Action EditRequested;
     public VolumeControls() {
-        BackColor=Skin.Background;ForeColor=Skin.Ink;Height=94;MinimumSize=new Size(300,94);
-        caption.Text="音量";caption.ForeColor=Skin.Muted;caption.AutoSize=false;
+        BackColor=Skin.Background;ForeColor=Skin.Ink;MinimumSize=new Size(280,LayoutHeight);Height=LayoutHeight;
+        caption.Text="音量";caption.ForeColor=Skin.Muted;caption.TextAlign=ContentAlignment.MiddleLeft;
         slider.Minimum=0;slider.Maximum=1000;slider.SmallChange=1;slider.AccessibleName="音量（左右キーで0.1％）";
         number.Minimum=0;number.Maximum=100;number.DecimalPlaces=1;number.Increment=0.1m;
-        number.BackColor=Skin.Surface;number.ForeColor=Skin.Ink;number.TextAlign=HorizontalAlignment.Right;number.AccessibleName="音量％（0.1刻み）";
-        unit.Text="%";unit.ForeColor=Skin.Muted;
-        down.Text="−";up.Text="＋";edit.Text="設定";
-        down.AccessibleName="音量を0.1％下げる";up.AccessibleName="音量を0.1％上げる";edit.AccessibleName="音量プリセットの名前と値を設定";
-        Controls.AddRange(new Control[]{caption,slider,number,unit,down,up,edit});
-        foreach(ModernButton button in new[]{down,up,edit}){button.BackColor=Skin.Surface;button.ForeColor=Skin.Ink;tips.SetToolTip(button,button.AccessibleName);}
+        number.BackColor=Skin.Surface;number.ForeColor=Skin.Ink;number.TextAlign=HorizontalAlignment.Right;number.AccessibleName="音量％（上下キーで0.1刻み）";
+        unit.Text="%";unit.ForeColor=Skin.Muted;unit.TextAlign=ContentAlignment.MiddleLeft;
+        edit.Text="設定";edit.AccessibleName="音量プリセットの名前と値を設定";
+        edit.BackColor=Skin.Surface;edit.ForeColor=Skin.Ink;
+        tips.SetToolTip(edit,edit.AccessibleName);tips.SetToolTip(number,number.AccessibleName);
+        Controls.AddRange(new Control[]{caption,slider,number,unit});
         slider.Scroll+=delegate{Request(slider.Value/1000.0);};
         number.ValueChanged+=delegate{if(!updating)Request((double)number.Value/100.0);};
-        down.Click+=delegate{Request(((double)number.Value-0.1)/100.0);};
-        up.Click+=delegate{Request(((double)number.Value+0.1)/100.0);};
         edit.Click+=delegate{if(EditRequested!=null)EditRequested();};
         for(int i=0;i<3;i++) {
             int index=i;ModernButton button=presets[i];button.BackColor=Skin.Surface;button.ForeColor=Skin.Ink;
-            button.Font=new Font("Yu Gothic UI",8F);button.AutoEllipsis=true;Controls.Add(button);
+            button.Font=new Font("Yu Gothic UI",8.5F);Controls.Add(button);
             button.Click+=delegate{if(PresetRequested!=null)PresetRequested(index);};
         }
-        Resize+=delegate{Arrange();};Arrange();
+        Controls.Add(edit);
+        Resize+=delegate{Arrange();};FontChanged+=delegate{Arrange();};Arrange();
     }
     public static double Normalize(double value) {
         if(Double.IsNaN(value)||Double.IsInfinity(value))return 0;
@@ -64,7 +64,7 @@ public sealed class VolumeControls : UserControl {
             VolumePreset preset=saved!=null&&i<saved.Count?saved[i]:null;
             bool ready=preset!=null&&preset.configured;
             string name=preset==null?"プリセット "+(i+1):preset.name;
-            presets[i].Text=name+"\n"+(ready?(preset.volume*100).ToString("0.0")+"%":"未設定");
+            presets[i].Text=ready?(preset.volume*100).ToString("0.0")+"%  "+name:(i+1)+"  未設定";
             presets[i].Enabled=ready;
             presets[i].Active=ready&&Math.Abs(Normalize(value)-preset.volume)<0.00001;
             presets[i].AccessibleName=name+" / "+(ready?(preset.volume*100).ToString("0.0")+"％を呼び出す":"未設定");
@@ -72,13 +72,18 @@ public sealed class VolumeControls : UserControl {
         }
     }
     void Arrange() {
-        int width=ClientSize.Width;
-        caption.SetBounds(0,7,36,22);slider.SetBounds(38,2,Math.Max(24,width-222),30);
-        down.SetBounds(width-176,1,29,29);number.SetBounds(width-141,4,72,26);
-        unit.SetBounds(width-66,7,17,23);up.SetBounds(width-40,1,32,29);
-        int presetWidth=Math.Max(62,(width-64)/3);
-        for(int i=0;i<3;i++)presets[i].SetBounds(i*(presetWidth+4),41,presetWidth,45);
-        edit.SetBounds(width-48,46,46,34);
+        const int rowHeight=28,gap=5,editWidth=49,numberWidth=72,unitWidth=19;
+        int width=ClientSize.Width,numberLeft=width-unitWidth-numberWidth;
+        caption.SetBounds(0,0,36,rowHeight);
+        slider.SetBounds(caption.Right,0,Math.Max(1,numberLeft-caption.Right-gap),rowHeight);
+        number.SetBounds(numberLeft,Math.Max(0,(rowHeight-number.PreferredHeight)/2),numberWidth,number.PreferredHeight);
+        unit.SetBounds(number.Right+3,0,unitWidth-3,rowHeight);
+        int presetSpan=width-editWidth-3*gap;
+        for(int i=0;i<presets.Length;i++) {
+            int start=i*presetSpan/presets.Length,end=(i+1)*presetSpan/presets.Length;
+            presets[i].SetBounds(start+i*gap,31,end-start,30);
+        }
+        edit.SetBounds(width-editWidth,31,editWidth,30);
     }
     protected override void Dispose(bool disposing){if(disposing)tips.Dispose();base.Dispose(disposing);}
 }

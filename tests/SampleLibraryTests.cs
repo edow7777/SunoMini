@@ -28,7 +28,10 @@ static class SampleLibraryTests {
         Check(resource[0].Name=="Sample Album"&&resource[1].Name=="Sample Playlist","sample labels distinguish Album and Playlist without inventing titles");
         using(var form=new SampleTestPlayer()) {
             string fresh=Fixture("fresh");var initial=Load(form,fresh);
-            Check(initial.playlists.Count==2&&initial.playlists[0].Url==Album&&initial.playlists[1].Url==Playlist,"missing user settings receive samples on first load");
+            Check(initial.playlists.Count==2&&initial.playlists[0].Url==Album&&initial.playlists[1].Url==Playlist&&!initial.compactPlayer,"missing user settings receive samples and regular player layout");
+            var management=(Button)Get(form,"libraryActions");
+            var options=management.ContextMenuStrip.Items;
+            Check(management.Text=="リスト管理"&&options.Count==3&&options[0].Text=="URLから登録"&&options[1].Text=="曲一覧を更新"&&options[2].Text=="選択中の登録を削除","one adjacent menu surfaces all library actions");
             Check(!File.Exists(Path.Combine(fresh,"playlists.json")),"loading samples does not overwrite or copy a user settings file");
             Select(form,initial,0);Call(form,"Save");var reloaded=Load(form,fresh);
             Check(reloaded.playlists.Count==2,"first save and subsequent load do not duplicate samples");
@@ -36,6 +39,7 @@ static class SampleLibraryTests {
             var one=Load(form,fresh);Check(one.playlists.Count==1&&one.playlists[0].Url==Playlist,"ordinary registration removal keeps only the remaining Playlist");
             Select(form,one,0);await (Task)Call(form,"RemoveSelectedPlaylist",false);
             var empty=Load(form,fresh);Check(empty.playlists.Count==0&&empty.selected==null,"ordinary removal of the last sample saves an empty library");
+            Check(options[0].Enabled&&!options[1].Enabled&&!options[2].Enabled,"empty library menu retains registration and disables actions needing a selection");
             for(int i=0;i<3;i++){Select(form,Load(form,fresh),-1);await (Task)Call(form,"NavigateSelected");}
             Check(Load(form,fresh).playlists.Count==0,"list refresh and repeated loads never restore deleted registrations");
         }
@@ -43,12 +47,12 @@ static class SampleLibraryTests {
             Check(Load(restarted,Fixture("fresh")).playlists.Count==0,"a new player instance respects the saved empty library");
             string existing=Fixture("existing");string path=Path.Combine(existing,"playlists.json");
             const string custom="https://suno.com/playlist/aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee";
-            var user=new SavedSettings{selected=custom,volume=.27,shuffle=true,repeatMode="one",lyricsEnabled=false,lightTheme=true};
+            var user=new SavedSettings{selected=custom,volume=.27,shuffle=true,repeatMode="one",lyricsEnabled=false,lightTheme=true,compactPlayer=true};
             user.playlists.Add(new PlaylistEntry{Name="Existing test registration",Url=custom});
             File.WriteAllText(path,Json.Serialize(user),new UTF8Encoding(false));byte[] original=File.ReadAllBytes(path);
             var loaded=Load(restarted,existing);
             Check(loaded.playlists.Count==1&&loaded.playlists[0].Url==custom&&loaded.selected==custom,"existing registrations and selection receive no sample merge");
-            Check(loaded.volume==.27&&loaded.shuffle&&loaded.repeatMode=="one"&&!loaded.lyricsEnabled&&loaded.lightTheme,"existing user playback and display preferences survive");
+            Check(loaded.volume==.27&&loaded.shuffle&&loaded.repeatMode=="one"&&!loaded.lyricsEnabled&&loaded.lightTheme&&loaded.compactPlayer,"existing user playback and display preferences survive");
             Check(Convert.ToBase64String(original)==Convert.ToBase64String(File.ReadAllBytes(path)),"loading existing settings leaves the file bytes untouched");
             string disabled=Fixture("disabled");File.WriteAllText(Path.Combine(disabled,"playlists.json"),"{\"playlists\":[],\"selected\":null}",new UTF8Encoding(false));
             Check(Load(restarted,disabled).playlists.Count==0,"an already empty user library is respected");

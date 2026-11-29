@@ -8,6 +8,9 @@ using Microsoft.Web.WebView2.WinForms;
 
 public sealed class CoverWindow : Form {
     const string LocalUrl=PlayerForm.CoverObsUrl+"#player";
+    const int ToolbarHeight=34,PlaybackHeight=38,ActionsHeight=34;
+    const int ExpandedControlsHeight=PlaybackHeight+VolumeControls.LayoutHeight+ActionsHeight;
+    static readonly Size ExpandedMinimum=new Size(360,500),FoldedMinimum=new Size(300,360);
     readonly WebView2 visual=new WebView2();
     readonly string data;
     Task initialization;
@@ -17,8 +20,8 @@ public sealed class CoverWindow : Form {
     readonly System.Windows.Forms.Timer resizeTimer=new System.Windows.Forms.Timer{Interval=350};
     bool updating,embedded,disposingContent,arranging,controlsCollapsed;
     readonly Panel content=new Panel{Dock=DockStyle.Fill};
-    readonly Panel toolbar=new Panel{Dock=DockStyle.Top,Height=78,BackColor=Skin.Background};
-    readonly Panel transport=new Panel{Dock=DockStyle.Bottom,Height=190,BackColor=Skin.Background};
+    readonly Panel toolbar=new Panel{Dock=DockStyle.Top,Height=ToolbarHeight,BackColor=Skin.Background,TabIndex=0};
+    readonly Panel transport=new Panel{Dock=DockStyle.Bottom,Height=ExpandedControlsHeight,BackColor=Skin.Background,TabIndex=2};
     readonly ModernButton copy=new ModernButton(),suno=new ModernButton();
     readonly ModernButton docking=new ModernButton();
     readonly ModernButton fold=new ModernButton();
@@ -33,10 +36,13 @@ public sealed class CoverWindow : Form {
             controlsCollapsed=value;
             if(!embedded) {
                 Size previous=Size;
-                MinimumSize=controlsCollapsed?new Size(300,360):new Size(360,640);
-                Size=new Size(Math.Max(MinimumSize.Width,previous.Width),Math.Max(MinimumSize.Height,previous.Height+(controlsCollapsed?-188:188)));
+                MinimumSize=controlsCollapsed?FoldedMinimum:ExpandedMinimum;
                 Rectangle work=Screen.FromControl(this).WorkingArea;
-                Location=new Point(Math.Max(work.Left,Math.Min(Left,work.Right-Width)),Math.Max(work.Top,Math.Min(Top,work.Bottom-Height)));
+                if(WindowState==FormWindowState.Normal) {
+                    int change=ExpandedControlsHeight-ActionsHeight;
+                    Size=new Size(Math.Max(MinimumSize.Width,previous.Width),Math.Max(MinimumSize.Height,Math.Min(work.Height,previous.Height+(controlsCollapsed?-change:change))));
+                    Location=new Point(Math.Max(work.Left,Math.Min(Left,work.Right-Width)),Math.Max(work.Top,Math.Min(Top,work.Bottom-Height)));
+                }
             }
             ArrangeControls();
             if(ControlsCollapsedChanged!=null)ControlsCollapsedChanged();
@@ -48,39 +54,42 @@ public sealed class CoverWindow : Form {
     public event Action<string> TransportRequested;
     public event Action ShuffleRequested,RepeatRequested,LyricsRequested;
     public CoverWindow(string dataDirectory) {
-        data=dataDirectory; Text="歌詞カバー — SUNO Mini"; ClientSize=new Size(456,910); MinimumSize=new Size(360,640);
+        const int initialArtworkWidth=448;
+        data=dataDirectory; Text="歌詞カバー — SUNO Mini";
+        ClientSize=new Size(initialArtworkWidth,initialArtworkWidth+ToolbarHeight+ExpandedControlsHeight);MinimumSize=ExpandedMinimum;
         Icon=System.Drawing.Icon.ExtractAssociatedIcon(Application.ExecutablePath);
         StartPosition=FormStartPosition.CenterScreen; BackColor=Skin.Background; ForeColor=Skin.Ink;
         Font=new Font("Yu Gothic UI",9);
         copy.Text="正方形OBS URL";copy.AccessibleName="正方形Cover＋歌詞のOBS URLをコピー・640×640";copy.BackColor=Skin.Surface;copy.ForeColor=Skin.Ink;
         copy.Click+=delegate {Clipboard.SetText(PlayerForm.CoverObsUrl);copy.Text="コピー済み";};
         tips.SetToolTip(copy,"正方形Cover＋歌詞用。OBSブラウザーソースは幅640・高さ640に設定してください。");
-        top.Text="最前面";top.Bounds=new Rectangle(154,9,88,26);top.BackColor=Skin.Background;top.ForeColor=Skin.Muted;
+        top.Text="最前面";top.BackColor=Skin.Background;top.ForeColor=Skin.Muted;top.TabIndex=0;
         top.CheckedChanged+=delegate {if(!embedded)TopMost=top.Checked;};
         toolbar.Controls.Add(copy);toolbar.Controls.Add(top);
-        theme.BackColor=Skin.Surface;theme.ForeColor=Skin.Ink;toolbar.Controls.Add(theme);
+        theme.BackColor=Skin.Surface;theme.ForeColor=Skin.Ink;theme.TabIndex=1;toolbar.Controls.Add(theme);
+        copy.TabIndex=2;
         theme.Click+=delegate{if(ThemeRequested!=null)ThemeRequested();};
         docking.Text="本体と合体";docking.BackColor=Skin.Surface;docking.ForeColor=Skin.Ink;
-        docking.AccessibleName="本体と合体 / 分離";toolbar.Controls.Add(docking);
+        docking.AccessibleName="本体と合体 / 分離";docking.TabIndex=3;toolbar.Controls.Add(docking);
         docking.Click+=delegate{if(DockRequested!=null)DockRequested();};
         suno.Text="公式の歌詞を開く";suno.AccessibleName=suno.Text;suno.BackColor=Skin.Surface;suno.ForeColor=Skin.Ink;
         suno.Click+=delegate{if(SunoRequested!=null)SunoRequested();};
         tips.SetToolTip(suno,"再生中の曲をSUNO公式ページで開きます。許可は本体の「歌詞設定」で変更できます。");
-        toolbar.Controls.Add(suno);
+        transport.Controls.Add(suno);
         toolbar.Resize+=delegate{ArrangeControls();};
-        visual.Dock=DockStyle.Fill;visual.DefaultBackgroundColor=Skin.Background;
+        visual.Dock=DockStyle.Fill;visual.DefaultBackgroundColor=Skin.Background;visual.TabIndex=1;
         ModernButton[] buttons={shuffle,previous,play,stop,next,repeat};
         string[] glyphs={"shuffle","previous","play","stop","next","repeat"};
         string[] names={"ランダム再生","前の曲","再生 / 一時停止","停止して曲の先頭へ","次の曲","リピート"};
-        for(int i=0;i<buttons.Length;i++){buttons[i].Glyph=glyphs[i];buttons[i].AccessibleName=names[i];buttons[i].BackColor=Skin.Surface;buttons[i].ForeColor=Skin.Ink;tips.SetToolTip(buttons[i],names[i]);transport.Controls.Add(buttons[i]);}
+        for(int i=0;i<buttons.Length;i++){buttons[i].Glyph=glyphs[i];buttons[i].AccessibleName=names[i];buttons[i].BackColor=Skin.Surface;buttons[i].ForeColor=Skin.Ink;buttons[i].TabIndex=i;tips.SetToolTip(buttons[i],names[i]);transport.Controls.Add(buttons[i]);}
         play.Primary=true;
         previous.Click+=delegate {Request("move(-1)");};play.Click+=delegate {Request("toggle()");};stop.Click+=delegate {Request("stop()");};next.Click+=delegate {Request("move(1)");};
         shuffle.Click+=delegate {if(ShuffleRequested!=null)ShuffleRequested();};repeat.Click+=delegate {if(RepeatRequested!=null)RepeatRequested();};
         lyrics.Text="歌詞を表示";lyrics.AccessibleName="歌詞の表示をオン・オフ";lyrics.BackColor=Skin.Background;lyrics.ForeColor=Skin.Ink;transport.Controls.Add(lyrics);
         lyrics.CheckedChanged+=delegate {if(!updating&&LyricsRequested!=null)LyricsRequested();};
-        VolumePanel=new VolumeControls();transport.Controls.Add(VolumePanel);
+        VolumePanel=new VolumeControls{TabIndex=6};transport.Controls.Add(VolumePanel);
         fold.BackColor=Skin.Surface;fold.ForeColor=Skin.Ink;fold.Font=new Font("Yu Gothic UI",8F);
-        fold.Click+=delegate {ControlsCollapsed=!ControlsCollapsed;};transport.Controls.Add(fold);
+        fold.Click+=delegate {ControlsCollapsed=!ControlsCollapsed;};fold.TabIndex=9;transport.Controls.Add(fold);
         transport.Resize+=delegate {ArrangeControls();};
         content.Controls.Add(visual);content.Controls.Add(toolbar);content.Controls.Add(transport);Controls.Add(content);
         ArrangeControls();ApplyTheme();
@@ -93,25 +102,30 @@ public sealed class CoverWindow : Form {
         arranging=true;
         toolbar.SuspendLayout();transport.SuspendLayout();
         try {
-            bool collapsed=!embedded&&controlsCollapsed;
+            bool collapsed=!embedded&&controlsCollapsed,showPlayback=!embedded&&!collapsed;
+            Panel actions=embedded?toolbar:transport;
+            if(lyrics.Parent!=actions)lyrics.Parent=actions;
+            if(suno.Parent!=actions)suno.Parent=actions;
+            lyrics.TabIndex=embedded?0:7;suno.TabIndex=embedded?1:8;
             top.Visible=docking.Visible=theme.Visible=!embedded;
-            copy.Visible=!collapsed;
+            copy.Visible=showPlayback;
             suno.Visible=!collapsed;
+            transport.Visible=!embedded;
+            transport.Height=embedded?0:collapsed?ActionsHeight:ExpandedControlsHeight;
             ModernButton[] buttons={shuffle,previous,play,stop,next,repeat};
-            int left=(transport.Width-306)/2;
-            for(int i=0;i<buttons.Length;i++){buttons[i].Visible=!embedded&&!collapsed;buttons[i].SetBounds(left+i*52,8,46,42);}
-            VolumePanel.Visible=!embedded&&!collapsed;
+            int left=(transport.Width-280)/2;
+            for(int i=0;i<buttons.Length;i++){buttons[i].Visible=showPlayback;buttons[i].SetBounds(left+i*47,3,45,32);}
+            VolumePanel.Visible=showPlayback;
             fold.Visible=!embedded;fold.Text=collapsed?"操作を表示":"操作を収納";
             fold.AccessibleName=collapsed?"再生操作と音量を表示":"再生操作と音量を収納";
             tips.SetToolTip(fold,fold.AccessibleName);
-            toolbar.Height=embedded||collapsed?44:78;transport.Height=embedded?44:collapsed?36:190;
-            copy.SetBounds(10,embedded?7:43,embedded?176:120,embedded?30:28);
-            top.SetBounds(10,9,84,26);theme.SetBounds(104,7,32,30);
-            suno.SetBounds(embedded?194:138,embedded?7:43,138,embedded?30:28);docking.SetBounds(toolbar.Width-108,7,98,30);
-            if(embedded)lyrics.SetBounds((transport.Width-140)/2,9,140,26);
-            else lyrics.SetBounds(10,transport.Height-31,122,26);
-            fold.SetBounds(transport.Width-140,transport.Height-33,132,30);
-            VolumePanel.SetBounds(12,57,Math.Max(300,transport.Width-24),94);
+            top.SetBounds(8,3,84,28);theme.SetBounds(96,3,29,28);
+            copy.SetBounds(130,3,113,28);docking.SetBounds(toolbar.Width-94,3,86,28);
+            int actionsTop=embedded?0:transport.Height-ActionsHeight;
+            lyrics.SetBounds(8,actionsTop+3,94,28);
+            suno.SetBounds(embedded?toolbar.Width-138:106,actionsTop+3,130,28);
+            fold.SetBounds(transport.Width-102,actionsTop+3,94,28);
+            VolumePanel.SetBounds(10,PlaybackHeight,transport.Width-20,VolumeControls.LayoutHeight);
         } finally {transport.ResumeLayout();toolbar.ResumeLayout();arranging=false;}
     }
     public void ApplyTheme() {
@@ -132,7 +146,7 @@ public sealed class CoverWindow : Form {
     }
     public void Detach() {
         if(!embedded)return;
-        embedded=false;MinimumSize=controlsCollapsed?new Size(300,360):new Size(360,640);
+        embedded=false;MinimumSize=controlsCollapsed?FoldedMinimum:ExpandedMinimum;
         Controls.Add(content);content.Dock=DockStyle.Fill;content.Show();top.Enabled=true;TopMost=top.Checked;
         docking.Text="本体と合体";ArrangeControls();
         if(detachedBounds.Width>=MinimumSize.Width&&detachedBounds.Height>=MinimumSize.Height)Bounds=detachedBounds;

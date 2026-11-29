@@ -27,6 +27,27 @@ h1{font-size:clamp(17px,4.7vw,23px);line-height:1.4;letter-spacing:.02em;margin:
 footer{margin-top:22px}.timeline{height:2px;background:#e7f5eb30;overflow:hidden;border-radius:2px}#progress{height:100%;width:0;background:var(--mint)}
 .clock{display:flex;justify-content:space-between;margin-top:10px;font-size:9px;letter-spacing:.1em;font-variant-numeric:tabular-nums;color:#e1eee5a6}
 @media(max-height:540px){.lyrics{min-height:110px;gap:8px;margin-bottom:16px}#previous{display:none}.details{padding-top:13px}.content{bottom:18px}footer{margin-top:16px}#current{font-size:clamp(18px,5.8vw,27px)}}
+/* The desktop cover opens at /cover#player. Keep the surrounding lyric lines
+   in its square window while giving the current line room to wrap. */
+@media (min-height:420px) and (max-height:540px) {
+  body:target .content {
+    top:48px;
+    display:flex;
+    flex-direction:column;
+    justify-content:flex-end;
+  }
+  body:target .lyrics {min-height:0;gap:5px;margin-bottom:10px}
+  body:target #current {font-size:clamp(19px,min(5.2vw,5.1vh),25px)}
+  body:target #previous, body:target #next {
+    display:-webkit-box;
+    -webkit-box-orient:vertical;
+    -webkit-line-clamp:1;
+    max-height:1.55em;
+  }
+  body:target #message:empty {display:none}
+  body:target .details {padding-top:10px}
+  body:target footer {margin-top:12px}
+}
 @media(max-height:320px){
   header{top:14px;left:16px;right:16px}.logo{font-size:8px;letter-spacing:1px}#state{font-size:7px;letter-spacing:.7px}
   .content{left:16px;right:16px;bottom:12px}.lyrics{min-height:0;gap:0;margin-bottom:12px}

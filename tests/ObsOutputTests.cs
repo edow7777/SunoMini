@@ -9,7 +9,8 @@ static class ObsOutputTests {
         Application.EnableVisualStyles();var flags=BindingFlags.Instance|BindingFlags.NonPublic;
         using(var form=new ObsTestPlayer()) {
             var button=(Button)typeof(PlayerForm).GetField("copyObs",flags).GetValue(form);
-            Check(button.Text=="OBS URLを選ぶ","main button makes output choice explicit");
+            Check(button.Text=="OBS出力"&&button.AccessibleDescription.Contains("選んでOBS URLをコピー")&&
+                (bool)button.GetType().GetField("ShowsMenu").GetValue(button),"main button identifies OBS output and indicates a choice");
             Check(button.ContextMenuStrip!=null&&button.ContextMenuStrip.Items.Count==2,"two output formats remain available");
             var square=button.ContextMenuStrip.Items[0];var wide=button.ContextMenuStrip.Items[1];
             Check((string)square.Tag=="http://127.0.0.1:9865/cover","square choice routes to lyrics cover");
@@ -22,7 +23,8 @@ static class ObsOutputTests {
             var tips=(ToolTip)typeof(CoverWindow).GetField("tips",flags).GetValue(cover);
             Check(button.Text=="正方形OBS URL"&&button.AccessibleName.Contains("640×640"),"cover copy button identifies square OBS output");
             Check(tips.GetToolTip(button).Contains("幅640・高さ640"),"cover tooltip supplies browser-source dimensions");
-            Check(cover.ClientSize.Width==456&&cover.ClientSize.Height==910,"existing player cover window kept independently resizable");
+            Check(cover.FormBorderStyle==FormBorderStyle.Sizable&&cover.ClientSize.Width>=400&&cover.ClientSize.Height<=620,
+                "detached cover starts compact and stays independently resizable");
         }
         Console.WriteLine("OBS output: "+count+" PASS");return 0;
     }catch(Exception e){Console.Error.WriteLine(e);return 1;}}

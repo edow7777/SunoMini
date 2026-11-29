@@ -24,10 +24,11 @@ static class WindowLayoutTests {
     static void Check(bool value,string name){if(!value)throw new Exception(name);checks++;Console.WriteLine("PASS "+name);}
     static void Flush(){Application.DoEvents();if(uiError!=null)throw new Exception("UI thread failed",uiError);}
     static void Dock(PlayerForm form){((Task)Call(form,"ToggleCoverDock")).GetAwaiter().GetResult();Flush();}
-    static void HeaderFits(Control parent,params Control[] controls) {
+    static void ControlsFit(Control parent,params Control[] controls) {
         for(int i=0;i<controls.Length;i++) {
-            Check(controls[i].Visible&&controls[i].Left>=0&&controls[i].Right<=parent.ClientSize.Width,"header control fits");
-            for(int j=0;j<i;j++)Check(!controls[i].Bounds.IntersectsWith(controls[j].Bounds),"header controls do not overlap");
+            Check(controls[i].Visible&&controls[i].Parent==parent&&parent.ClientRectangle.Contains(controls[i].Bounds),
+                "control fits its parent: "+controls[i].AccessibleName);
+            for(int j=0;j<i;j++)Check(!controls[i].Bounds.IntersectsWith(controls[j].Bounds),"controls do not overlap");
         }
     }
     [STAThread]static int Main() {
@@ -40,6 +41,8 @@ static class WindowLayoutTests {
                 var cover=Get<CoverWindow>(form,"coverWindow");
                 Field(cover,"initialization").SetValue(cover,Task.FromResult(0));cover.Show();Flush();
                 object visual=Get<object>(cover,"visual");
+                var artwork=(Control)visual;
+                Check(artwork.Width==artwork.Height&&artwork.Width>=400,"detached default opens with a square artwork area");
                 var settings=Get<SavedSettings>(form,"settings");double volume=settings.volume;
                 int registrations=settings.playlists.Count;bool shuffle=settings.shuffle;string repeat=settings.repeatMode;
                 Check(!cover.ControlsCollapsed&&!settings.lightTheme,"existing settings default to expanded night mode");
@@ -59,8 +62,8 @@ static class WindowLayoutTests {
                 Check(!Get<Control>(cover,"copy").Visible&&!Get<Control>(cover,"suno").Visible,"fold hides secondary utility row");
                 cover.Size=new Size(300,360);Flush();
                 Check(cover.Size==new Size(300,360)&&Get<Control>(cover,"visual").Height>=200,"collapsed cover supports a small usable window");
-                HeaderFits(Get<Control>(cover,"toolbar"),Get<Control>(cover,"top"),Get<Control>(cover,"theme"),Get<Control>(cover,"docking"));
-                HeaderFits(Get<Control>(cover,"transport"),Get<Control>(cover,"lyrics"),Get<Control>(cover,"fold"));
+                ControlsFit(Get<Control>(cover,"toolbar"),Get<Control>(cover,"top"),Get<Control>(cover,"theme"),Get<Control>(cover,"docking"));
+                ControlsFit(Get<Control>(cover,"transport"),Get<Control>(cover,"lyrics"),Get<Control>(cover,"fold"));
                 cover.WindowState=FormWindowState.Minimized;Flush();cover.WindowState=FormWindowState.Normal;Flush();
                 Dock(form);
                 Check(!Get<Control>(cover,"fold").Visible&&!Get<Control>(cover,"theme").Visible,"docked mode keeps the shared main controls only");
@@ -75,9 +78,18 @@ static class WindowLayoutTests {
                 Check(!settings.lightTheme&&form.BackColor.GetBrightness()<0.2f,"cover theme button switches both windows to night mode");
                 Get<Button>(cover,"fold").PerformClick();Flush();
                 Check(!cover.ControlsCollapsed&&cover.VolumePanel.Visible&&Get<Control>(cover,"play").Visible,"expanding restores all playback controls");
-                Check(cover.Width>=360&&cover.Height>=640,"expanded controls enforce sufficient window size");
-                HeaderFits(Get<Control>(cover,"toolbar"),Get<Control>(cover,"copy"),Get<Control>(cover,"suno"));
-                HeaderFits(form,Get<Control>(form,"onTop"),Get<Control>(form,"theme"),Get<Control>(form,"minimize"),Get<Control>(form,"close"));
+                cover.Size=cover.MinimumSize;Flush();
+                var toolbar=Get<Control>(cover,"toolbar");var transport=Get<Control>(cover,"transport");var page=Get<Control>(cover,"visual");
+                Check(cover.Height<=500&&page.Height>=280&&toolbar.Height+transport.Height<=170,"expanded cover reserves most of its minimum window for artwork and lyrics");
+                ControlsFit(toolbar,Get<Control>(cover,"top"),Get<Control>(cover,"theme"),Get<Control>(cover,"copy"),Get<Control>(cover,"docking"));
+                ControlsFit(transport,Get<Control>(cover,"shuffle"),Get<Control>(cover,"previous"),Get<Control>(cover,"play"),Get<Control>(cover,"stop"),
+                    Get<Control>(cover,"next"),Get<Control>(cover,"repeat"),cover.VolumePanel,Get<Control>(cover,"lyrics"),Get<Control>(cover,"suno"),Get<Control>(cover,"fold"));
+                var volumePanel=cover.VolumePanel;
+                var volumeChildren=new Control[volumePanel.Controls.Count];volumePanel.Controls.CopyTo(volumeChildren,0);
+                ControlsFit(volumePanel,volumeChildren);
+                Check(volumePanel.Height<=64&&Get<Control>(volumePanel,"slider").Bottom<=Get<Control>(volumePanel,"edit").Top,
+                    "volume adjustment and presets occupy two separate rows");
+                ControlsFit(form,Get<Control>(form,"onTop"),Get<Control>(form,"theme"),Get<Control>(form,"minimize"),Get<Control>(form,"close"));
                 Check(Get<Control>(form,"onTop").Top<20,"main topmost switch is in the top row");
                 var top=Get<CheckBox>(form,"onTop");top.Checked=true;Check(form.TopMost,"relocated topmost switch still works");top.Checked=false;
                 Check(ReferenceEquals(visual,Get<object>(cover,"visual")),"fold/theme/dock changes preserve the WebView control");
