@@ -1,9 +1,17 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
+  function setText(id, value) {
+    const element = $(id);
+    if (element.textContent !== value) element.textContent = value;
+  }
+  function setHidden(id, value) {
+    const element = $(id);
+    if (element.hidden !== value) element.hidden = value;
+  }
   const localCover = window.location?.hash === '#player';
   let video = $('motion');
-  let track = null, lastGood = 0, song = '', image = '', motion = '', displayedLyrics = null;
+  let track = null, lastGood = 0, image = '', motion = '', lyricsEnabled = true;
   let connectionStatus = 'waiting', displayError = false, pollPending = false, pollTimer;
   const outgoing = $('outgoing-art'), fadeDuration = 600;
   let artGeneration = 0, artFade = null, artWaiting = false, artTimeout, artTransitions = 0;
@@ -54,9 +62,9 @@
       offline: 'SUNO Mini本体との通信を確認できません。起動を確認してください。接続が戻ると自動で復帰します。',
       response: '本体からの曲情報を読み取れません。自動で再確認します。'
     }[status] || '');
-    $('connection-message').textContent = message;
-    $('connection').hidden = !message;
-    $('connection-retry').hidden = !message;
+    setText('connection-message', message);
+    setHidden('connection', !message);
+    setHidden('connection-retry', !message);
   }
   window.addEventListener('error', () => {displayError = true; connection(connectionStatus);});
   window.addEventListener('unhandledrejection', () => {displayError = true; connection(connectionStatus);});
@@ -114,11 +122,11 @@
   function safeMedia(value) {
     try {const u = new URL(value); return u.protocol === 'https:' && !u.username && !u.password && !u.port && (u.hostname.endsWith('.suno.ai') || u.hostname.endsWith('.suno.com')) ? u.href : '';} catch {return '';}
   }
-  function resetLyrics() { displayedLyrics = null; for (const id of ['previous','current','next','message']) $(id).textContent = ''; }
   function clearIfStale() {
     // Keep the current card through a brief missed response instead of flashing/loading again.
-    if (performance.now() - lastGood < 3500) return;
-    track = null; $('card').hidden = true; video.pause(); resetLyrics();
+    if (!track || performance.now() - lastGood < 3500) return;
+    track = null; setHidden('card', true); video.pause();
+    clearLyrics();
   }
   function updateArt() {
     const nextImage = safeMedia(track.media?.image || track.cover);
@@ -143,7 +151,7 @@
     }
     if (!image && !motion) revealArt();
     if (motion && track.playing) startVideo();
-    else video.pause();
+    else if (!video.paused) video.pause();
   }
   bindVideo();
   function layoutChanged() {
@@ -173,6 +181,35 @@
       videoRecoveries++; video.dataset.recoveries = String(videoRecoveries); reloadVideo(true);
     } else if (stalled) video.dataset.state = 'stalled';
   }, 500);
+  const progressInterval = 250;
+  let timelineTimer, timelineDue = Infinity, nextProgressAt = 0, displayedPosition, displayedWidth;
+  function clearLyrics() {
+    for (const id of ['previous', 'current', 'next', 'message']) setText(id, '');
+  }
+  function stopTimeline() {
+    clearTimeout(timelineTimer);
+    timelineDue = Infinity;
+  }
+  function scheduleTimeline(due, now) {
+    if (timelineDue === due) return;
+    stopTimeline();
+    if (!Number.isFinite(due)) return;
+    timelineDue = due;
+    timelineTimer = setTimeout(() => {
+      timelineDue = Infinity;
+      try {renderTimeline();}
+      catch {displayError = true;connection(connectionStatus);}
+    }, Math.max(1, due - now));
+  }
+  function progressNeedsRefresh(previous) {
+    if (!previous || previous.id !== track.id || previous.playing !== track.playing ||
+      previous.duration !== track.duration || previous.positionRate !== track.positionRate) return true;
+    if (previous.position === track.position) return false;
+    // Seek events commonly arrive with a stationary anchor. A backwards jump or
+    // a large correction of a moving anchor should also move the progress bar now.
+    return !track.positionRate || track.position < previous.position ||
+      Math.abs(track.position - SunoLyricsTimeline.position(previous, track.positionObservedAt)) > .75;
+  }
   async function poll() {
     if(pollPending)return;
     pollPending = true;
@@ -187,60 +224,79 @@
       const state = await response.json();
       if(!state || typeof state !== 'object' || typeof state.connected !== 'boolean')throw Error('state');
       failure = 'display';
-      $('lyrics').hidden = state.lyricsEnabled === false;
+      lyricsEnabled = state.lyricsEnabled !== false;
+      setHidden('lyrics', !lyricsEnabled);
       if (state.connected && state.track) {
-        track = state.track; lastGood = performance.now(); $('card').hidden = false;
-        if (song !== track.id) {song = track.id;resetLyrics();}
-        $('title').textContent = track.title || ''; $('artist').textContent = track.artist || '';
-        $('state').textContent = track.playing ? 'NOW PLAYING' : 'PAUSED';
-        $('queue').textContent = state.index >= 0 ? `${String(state.index + 1).padStart(2,'0')} / ${String(state.count).padStart(2,'0')}` : '';
+        const previous = track;
+        track = state.track; lastGood = performance.now(); setHidden('card', false);
+        if (previous?.id !== track.id && !lyricsEnabled) clearLyrics();
+        setText('title', track.title || '');
+        setText('artist', track.artist || '');
+        setText('state', track.playing ? 'NOW PLAYING' : 'PAUSED');
+        setText('queue', state.index >= 0 ? `${String(state.index + 1).padStart(2,'0')} / ${String(state.count).padStart(2,'0')}` : '');
         updateArt();
+        renderTimeline(connectionStatus !== 'connected' || progressNeedsRefresh(previous));
+        displayError = false;
         connection('connected');
-      } else {clearIfStale();connection('waiting');}
+      } else {stopTimeline();clearIfStale();connection('waiting');}
     } catch {
       if(failure === 'display')displayError = true;
+      stopTimeline();
       clearIfStale();connection(failure);
     } finally {if(timeout !== undefined)clearTimeout(timeout);pollPending = false;pollTimer = setTimeout(poll, 350);}
   }
-  function frame() {
-    try {
-    if (track) {
-      const position = SunoLyricsTimeline.position(track);
-      const lines = track.media?.id === track.id ? track.media.lines || [] : [];
-      const current = SunoLyricsTimeline.at(lines, position);
-      const source = track.media?.lyricsSource;
-      const text = lines[current.index]?.text || '';
-      const blankCue = source === 'local-lrc' && current.index >= 0 && text === '';
-      const previous = blankCue ? '' : lines[current.index - 1]?.text || '';
-      const next = blankCue ? '' : lines[current.index + 1]?.text || '';
-      if (!displayedLyrics || displayedLyrics.text !== text || displayedLyrics.previous !== previous || displayedLyrics.next !== next) {
-        displayedLyrics = {text, previous, next};
-        $('previous').textContent = previous;
-        $('next').textContent = next;
-        $('current').textContent = text;
-      }
-      const status = (track.media?.id === track.id && track.media.lyricsStatus) || 'waiting';
-      $('message').textContent = lines.length ? (current.index < 0 ? 'INTRO' : source !== 'local-lrc' && !current.active && position - lines[current.index].end > 3 ? 'INSTRUMENTAL' : '') : localCover ?
-        ({
-          waiting: '同期歌詞を待っています。表示されない場合は、本体の歌詞カバーで「公式の歌詞を開く」を選んでください',
-          auth: 'SUNOがログインを求めています。本体の「SUNO画面」を確認してください',
-          forbidden: 'SUNO側でこの曲の歌詞の表示が拒否されました（403）',
-          'rate-limited': 'SUNO側でアクセスが制限されています。時間を置いてSUNO画面を確認してください',
-          error: 'SUNOから歌詞を受け取れませんでした。本体の「SUNO画面」を確認してください',
-          unavailable: 'この曲の同期歌詞はありません',
-          'mcp-processing': 'Sunoで同期歌詞を準備しています',
-          'mcp-transient': 'Sunoに接続できません。しばらくしてから自動で再試行します',
-          'mcp-unauthorized': '本体の「歌詞設定」からSunoに再接続してください',
-          'mcp-insufficient-scope': 'Sunoが歌詞取得に必要な権限を求めています。本体の「歌詞設定」から再接続してください',
-          'mcp-error': 'Sunoからこの曲の同期歌詞を取得できませんでした',
-          'mcp-unavailable': 'Sunoにこの曲の同期歌詞はありません'
-        }[status] || '同期歌詞の取得状態を確認してください') : '';
-      $('time').textContent = time(position); $('duration').textContent = time(track.duration);
-      $('progress').style.width = `${track.duration ? position / track.duration * 100 : 0}%`;
-    }
-      if(displayError && track) {displayError = false;connection(connectionStatus);}
-    } catch {displayError = true;connection(connectionStatus);}
-    finally {requestAnimationFrame(frame);}
+  const lyricsMessages = {
+    waiting: '同期歌詞を待っています。表示されない場合は、本体の歌詞カバーで「公式の歌詞を開く」を選んでください',
+    auth: 'SUNOがログインを求めています。本体の「SUNO画面」を確認してください',
+    forbidden: 'SUNO側でこの曲の歌詞の表示が拒否されました（403）',
+    'rate-limited': 'SUNO側でアクセスが制限されています。時間を置いてSUNO画面を確認してください',
+    error: 'SUNOから歌詞を受け取れませんでした。本体の「SUNO画面」を確認してください',
+    unavailable: 'この曲の同期歌詞はありません',
+    'mcp-processing': 'Sunoで同期歌詞を準備しています',
+    'mcp-transient': 'Sunoに接続できません。しばらくしてから自動で再試行します',
+    'mcp-unauthorized': '本体の「歌詞設定」からSunoに再接続してください',
+    'mcp-insufficient-scope': 'Sunoが歌詞取得に必要な権限を求めています。本体の「歌詞設定」から再接続してください',
+    'mcp-error': 'Sunoからこの曲の同期歌詞を取得できませんでした',
+    'mcp-unavailable': 'Sunoにこの曲の同期歌詞はありません'
+  };
+  function renderLyrics(position) {
+    const media = track.media?.id === track.id ? track.media : null;
+    const lines = media?.lines || [];
+    const {index} = SunoLyricsTimeline.at(lines, position);
+    const text = lines[index]?.text || '';
+    const blankCue = media?.lyricsSource === 'local-lrc' && index >= 0 && text === '';
+    setText('previous', blankCue ? '' : lines[index - 1]?.text || '');
+    setText('next', blankCue ? '' : lines[index + 1]?.text || '');
+    setText('current', text);
+    const instrumentalAt = index >= 0 && media.lyricsSource !== 'local-lrc' ? Number(lines[index].end) + 3 : Infinity;
+    const status = media?.lyricsStatus || 'waiting';
+    const message = lines.length ? (index < 0 ? 'INTRO' : position > instrumentalAt ? 'INSTRUMENTAL' : '') :
+      localCover ? lyricsMessages[status] || '同期歌詞の取得状態を確認してください' : '';
+    setText('message', message);
+    return Math.min(lines[index + 1]?.start ?? Infinity, position <= instrumentalAt ? instrumentalAt + .001 : Infinity);
   }
-  poll(); frame();
+  function renderTimeline(forceProgress = false) {
+    const now = Date.now();
+    const position = SunoLyricsTimeline.position(track, now);
+    const nextCue = lyricsEnabled ? renderLyrics(position) : Infinity;
+    if (forceProgress || now >= nextProgressAt) {
+      setText('time', time(position));
+      setText('duration', time(track.duration));
+      const width = `${track.duration ? Math.round(position / track.duration * 10000) / 100 : 0}%`;
+      if (displayedWidth !== width) {
+        $('progress').style.width = width;
+        displayedWidth = width;
+      }
+      displayedPosition = position;
+      nextProgressAt = now + progressInterval;
+    }
+    // Use the same audio clock and extrapolation limit for both wakeups.
+    // Duplicate snapshots preserve the already booked deadline.
+    const limit = SunoLyricsTimeline.position(track, Infinity);
+    const cueDue = position < nextCue && nextCue <= limit ?
+      Math.ceil(track.positionObservedAt + (nextCue - track.position) / track.positionRate * 1000) : Infinity;
+    const progressDue = position < limit || position !== displayedPosition ? nextProgressAt : Infinity;
+    scheduleTimeline(Math.min(progressDue, cueDue), now);
+  }
+  poll();
 })();

@@ -9,7 +9,7 @@ async function test(name,fn){await fn();checks.push(name);console.log('PASS '+na
   await test('disconnected local state shows waiting hint and returns automatically',async()=>{
     const c=await cover();assert.equal(c.elements.connection.hidden,true);c.state.connected=false;c.tick(4000);await c.poll();
     assert.equal(c.elements.card.hidden,true);assert.equal(c.elements.connection.hidden,false);assert.equal(c.context.window.SunoMiniCover.diagnostics().connection,'waiting');
-    c.state.connected=true;await c.poll();c.frame();assert.equal(c.elements.card.hidden,false);assert.equal(c.elements.connection.hidden,true);
+    c.state.connected=true;await c.poll();assert.equal(c.elements.card.hidden,false);assert.equal(c.elements.connection.hidden,true);
   });
   for(const failure of ['http','network','json'])await test('Cover '+failure+' failure remains visible and reconnects',async()=>{
     const c=await cover(),working=c.context.fetch;c.tick(4000);
@@ -17,10 +17,10 @@ async function test(name,fn){await fn();checks.push(name);console.log('PASS '+na
     await c.poll();assert.equal(c.elements.card.hidden,true);assert.equal(c.elements.connection.hidden,false);assert(!c.elements['connection-message'].textContent.includes('synthetic-private'));
     c.context.fetch=working;await c.poll();assert.equal(c.elements.card.hidden,false);assert.equal(c.elements.connection.hidden,true);
   });
-  await test('JavaScript rendering failure keeps animation alive and recovers',async()=>{
+  await test('JavaScript rendering failure recovers on the next state poll',async()=>{
     const c=await cover(),position=c.context.SunoLyricsTimeline.position;c.context.SunoLyricsTimeline.position=()=>{throw Error('synthetic-private');};
-    c.frame();assert.equal(c.context.window.SunoMiniCover.diagnostics().displayError,true);assert.equal(c.elements.connection.hidden,false);
-    c.context.SunoLyricsTimeline.position=position;c.frame();assert.equal(c.context.window.SunoMiniCover.diagnostics().displayError,false);assert.equal(c.elements.connection.hidden,true);
+    await c.poll();assert.equal(c.context.window.SunoMiniCover.diagnostics().displayError,true);assert.equal(c.elements.connection.hidden,false);
+    c.context.SunoLyricsTimeline.position=position;await c.poll();assert.equal(c.context.window.SunoMiniCover.diagnostics().displayError,false);assert.equal(c.elements.connection.hidden,true);
   });
   await test('manual connection retry invokes state poll without replaying the track',async()=>{
     const c=await cover();c.tick(4000);c.state.connected=false;await c.poll();c.state.connected=true;

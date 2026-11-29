@@ -205,7 +205,7 @@ async function test(name, run) {
         const published = {connected: ready && !!track, lyricsEnabled: true, track, index, count: tracks.length};
         return {ok: true, json: async () => JSON.parse(JSON.stringify(published))};
       };
-      const render = async () => { await obs.poll(); obs.frame(); };
+      const render = () => obs.poll();
       const lineText = () => ['previous','current','next'].map(id => obs.elements[id].textContent);
       h.app.state();
       assert(h.app.start(0));

@@ -25,7 +25,7 @@ public sealed class OfficialLyricsReader : IDisposable {
         new HashSet<CoreWebView2WebResourceResponseReceivedEventArgs>();
     WebView2 view;
     string target;
-    bool disposed;
+    bool disposed,loadInBackground,loadFailed;
 
     public OfficialLyricsReader(CoreWebView2Environment environment,Func<string,CoreWebView2WebResourceResponseReceivedEventArgs,Task> onLyricsResponse) {
         if(environment==null)throw new ArgumentNullException("environment");
@@ -38,21 +38,36 @@ public sealed class OfficialLyricsReader : IDisposable {
         loadError.Controls.Add(retry);
         page.Controls.Add(loadError);
         page.FormClosing+=delegate(object sender,FormClosingEventArgs e) {
-            if(!disposed&&e.CloseReason==CloseReason.UserClosing) {e.Cancel=true;page.Hide();}
+            if(!disposed&&e.CloseReason==CloseReason.UserClosing) {
+                e.Cancel=true;page.Hide();UpdateView();
+            }
         };
     }
 
     static string SongPage(string id) {return "https://suno.com/song/"+id;}
 
-    public void Follow(string canonicalSongId) {
+    public void Follow(string canonicalSongId,bool background) {
         if(disposed)return;
         Guid song;
         string id=Guid.TryParseExact(canonicalSongId,"D",out song)?song.ToString("D"):null;
-        if(id==target)return;
-        target=id;
+        if(id!=target) {
+            target=id;
+            ResetView();
+        }
+        loadInBackground=background;
+        UpdateView();
+    }
+
+    void UpdateView() {
+        if(target!=null&&(loadInBackground||page.Visible)) {
+            if(view==null&&!loadFailed)OpenView(target);
+        } else if(view!=null||loadFailed)ResetView();
+    }
+
+    void ResetView() {
         CloseView();
+        loadFailed=false;
         loadError.Hide();
-        if(id!=null)OpenView(id);
     }
 
     void CloseView() {
@@ -68,6 +83,7 @@ public sealed class OfficialLyricsReader : IDisposable {
         var reader=new WebView2{Dock=DockStyle.Fill};
         view=reader;
         try {
+            loadFailed=false;
             loadError.Hide();
             page.Controls.Add(reader);
             // Create a native host handle without showing or activating the reader window.
@@ -119,6 +135,7 @@ public sealed class OfficialLyricsReader : IDisposable {
     void ShowLoadError(WebView2 reader) {
         if(view!=reader||disposed)return;
         CloseView();
+        loadFailed=true;
         loadError.Show();
         System.Diagnostics.Trace.WriteLine("Suno lyric reader could not open the song page.");
     }
@@ -128,9 +145,10 @@ public sealed class OfficialLyricsReader : IDisposable {
             view.CoreWebView2!=null&&String.Equals(view.CoreWebView2.Source,SongPage(target),StringComparison.Ordinal);
     }
 
-    public void ShowPage(IWin32Window owner) {
-        if(disposed||target==null)return;
+    public void ShowPage(string canonicalSongId,IWin32Window owner) {
+        if(disposed||canonicalSongId==null)return;
         if(!page.Visible)page.Show(owner);
+        Follow(canonicalSongId,loadInBackground&&canonicalSongId==target);
         if(page.WindowState==FormWindowState.Minimized)page.WindowState=FormWindowState.Normal;
         page.Activate();
     }

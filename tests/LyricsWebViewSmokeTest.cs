@@ -27,18 +27,25 @@ sealed class OfflineLyricsPlayer : PlayerForm {
 
 static class LyricsWebViewSmokeTest {
     const BindingFlags Private = BindingFlags.NonPublic | BindingFlags.Instance;
-    const string SongId = "00000000-0000-4000-8000-000000000071";
+    const string SongId = "00000000-0000-4000-8000-000000000a71";
+    const string NextSongId = "00000000-0000-4000-8000-000000000072";
     const string AlbumUrl = "https://suno.com/album/ca996aaf-d397-4a36-b7f3-3b333ef51fc0";
     const string LyricsPath = "/a/api/gen/" + SongId + "/aligned_lyrics/v2/";
     const string LyricsUrl = "https://suno.com" + LyricsPath;
     const string Title = "Offline song fixture";
     const string Line = "Offline timing fixture";
+    const string LocalLine = "Local timing fixture";
+    const string FallbackLine = "Fallback timing fixture";
     const double Start = 1.25;
     const double End = 4.5;
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
 
     static T Get<T>(PlayerForm form, string field) {
         return (T)typeof(PlayerForm).GetField(field, Private).GetValue(form);
+    }
+
+    static T ReaderField<T>(OfficialLyricsReader reader, string field) {
+        return (T)typeof(OfficialLyricsReader).GetField(field, Private).GetValue(reader);
     }
 
     static object Call(PlayerForm form, string method, params object[] args) {
@@ -148,6 +155,128 @@ static class LyricsWebViewSmokeTest {
             Json.Serialize(SongId) + ").lines.length");
         Check(cacheSize == "0", "Revocation did not clear the browser's lyric cache.");
         Console.WriteLine("PASS revocation cleared the OBS lyrics, diagnostics and browser lyric cache.");
+        await CheckReaderLifecycle(form, browser);
+    }
+
+    static void ServeOfflineSong(WebView2 view, string id, bool fetchLyrics) {
+        string songUrl = "https://suno.com/song/" + id;
+        Action configure = delegate {
+            var core = view.CoreWebView2;
+            if (core == null) return;
+            core.AddWebResourceRequestedFilter("*", CoreWebView2WebResourceContext.All);
+            core.WebResourceRequested += delegate(object sender, CoreWebView2WebResourceRequestedEventArgs e) {
+                string body = "", contentType = "text/plain", reason = "Fixture refused";
+                int status = 403;
+                if (e.Request.Method == "GET" && e.Request.Uri == songUrl) {
+                    body = "<!doctype html><meta charset='utf-8'><title>Offline song page</title>";
+                    contentType = "text/html";
+                    reason = "OK";
+                    status = 200;
+                } else if (fetchLyrics && e.Request.Method == "GET" && e.Request.Uri == LyricsUrl) {
+                    body = Json.Serialize(new {clip_id = id, aligned_lyrics = new[] {
+                        new {text = FallbackLine, start_s = Start, end_s = End}
+                    }});
+                    contentType = "application/json";
+                    reason = "OK";
+                    status = 200;
+                }
+                e.Response = core.Environment.CreateWebResourceResponse(
+                    new MemoryStream(Encoding.UTF8.GetBytes(body), false), status, reason,
+                    "Content-Type: " + contentType + "; charset=utf-8\r\nCache-Control: no-store");
+            };
+        };
+        if (view.CoreWebView2 != null) configure();
+        else view.CoreWebView2InitializationCompleted += delegate { configure(); };
+    }
+
+    static async Task CheckReaderLifecycle(PlayerForm form, WebView2 browser) {
+        Get<Timer>(form, "timer").Stop();
+        await WaitFor(() => !Get<bool>(form, "polling"), "The previous playback poll did not finish.");
+        typeof(PlayerForm).GetField("playbackEnvironment", Private).SetValue(form, browser.CoreWebView2.Environment);
+        Call(form, "FollowLyrics", SongId, true, false);
+        Call(form, "FollowLyrics", SongId, false, true);
+        Check(Get<OfficialLyricsReader>(form, "lyricsReader") == null, "Revoked consent allowed the official reader to open.");
+        string localPath = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "suno-lyrics", SongId + ".lrc");
+        Directory.CreateDirectory(Path.GetDirectoryName(localPath));
+        File.WriteAllText(localPath, "[00:01.25]" + LocalLine);
+
+        await (Task)Call(form, "ApplyLyricsConsent", true);
+        Check(Get<OfficialLyricsReader>(form, "lyricsReader") == null, "Fallback started before the first local lookup.");
+        await WaitFor(() => {
+            Call(form, "Render");
+            return Get<string>(form, "publicState").Contains(LocalLine);
+        }, "The measured local timing did not reach playback.");
+        Check(Get<OfficialLyricsReader>(form, "lyricsReader") == null, "Fallback started with current local timing.");
+
+        Call(form, "ToggleLyrics");
+        File.Delete(localPath);
+        await WaitFor(() => {
+            Call(form, "Render");
+            return !Get<string>(form, "publicState").Contains(LocalLine);
+        }, "The removed local timing did not expire.");
+        Check(Get<OfficialLyricsReader>(form, "lyricsReader") == null, "Fallback started with lyrics turned off.");
+
+        Get<Snapshot>(form, "current").track.media = new TrackMedia {
+            id = NextSongId, lyricsStatus = "ready", lines = new[] {new LyricLine {text = "Stale timing", start = Start}}
+        };
+        Call(form, "ToggleLyrics");
+        var reader = Get<OfficialLyricsReader>(form, "lyricsReader");
+        Check(reader != null, "Timing for another song prevented the current song's fallback.");
+        var page = ReaderField<Form>(reader, "page");
+        var fallback = ReaderField<WebView2>(reader, "view");
+        Check(fallback != null && !page.Visible, "The fallback view should load with its window hidden.");
+        ServeOfflineSong(fallback, SongId, true);
+        Call(form, "Render");
+        Check(ReaderField<WebView2>(reader, "view") == fallback, "A repeated render restarted the in-flight fallback.");
+        var songUrl = new Uri("https://suno.com/song/" + SongId);
+        await WaitFor(() => fallback.Source == songUrl && fallback.CoreWebView2 != null &&
+            fallback.CoreWebView2.DocumentTitle == "Offline song page", "The hidden WebView did not reach its offline song page.");
+        await fallback.CoreWebView2.ExecuteScriptAsync("void fetch(" + Json.Serialize(LyricsPath) +
+            ", {credentials: 'omit'}).then(response => response.json())");
+        try {
+            await WaitFor(() => Json.Serialize(Get<LyricsObservationLog>(form, "lyricsObservation").Snapshot(SongId))
+                    .Contains("\"stage\":\"Accepted\""), "The hidden WebView did not deliver its timed lyric response.");
+        } catch (TimeoutException) {
+            Console.Error.WriteLine(Json.Serialize(Get<LyricsObservationLog>(form, "lyricsObservation").Snapshot(SongId)));
+            throw;
+        }
+        await (Task)Call(form, "Poll");
+        var published = Get<string>(form, "publicState");
+        Check(published.Contains(FallbackLine) && !published.Contains("Stale timing"),
+            "The active song's fallback timings were absent from playback state.");
+        Check(ReaderField<WebView2>(reader, "view") == null && fallback.IsDisposed,
+            "The fallback stayed open after its timings reached the main page.");
+        var activeTrack = Get<Snapshot>(form, "current").track;
+        activeTrack.id = SongId.ToUpperInvariant();
+        Call(form, "Render");
+        Check(ReaderField<WebView2>(reader, "view") == null, "Main-page timing did not suppress redundant fallback.");
+        var publishedTrack = Json.Deserialize<Snapshot>(Get<string>(form, "publicState")).track;
+        Check(publishedTrack.media.id == publishedTrack.id && publishedTrack.media.lines[0].text == FallbackLine &&
+            activeTrack.media.id == SongId, "Equivalent UUID casing did not preserve ready timing on the published media.");
+
+        page.Opacity = 0;
+        page.StartPosition = FormStartPosition.Manual;
+        page.Location = form.Location;
+        await (Task)Call(form, "ShowOfficialLyrics");
+        var manual = ReaderField<WebView2>(reader, "view");
+        Check(page.Visible && manual != null, "Manual opening failed while fallback was suppressed.");
+        ServeOfflineSong(manual, SongId, false);
+        await WaitFor(() => manual.Source == new Uri("https://suno.com/song/" + SongId),
+            "The manual song page did not navigate to the current song.");
+        Call(form, "ToggleLyrics");
+        Check(ReaderField<WebView2>(reader, "view") == manual, "Turning lyrics off closed the visible song page.");
+        Get<Snapshot>(form, "current").track.id = NextSongId;
+        Call(form, "Render");
+        var nextView = ReaderField<WebView2>(reader, "view");
+        Check(page.Visible && manual.IsDisposed && nextView != null && nextView != manual,
+            "The visible song page did not follow the track change.");
+        ServeOfflineSong(nextView, NextSongId, false);
+        await WaitFor(() => nextView.Source == new Uri("https://suno.com/song/" + NextSongId),
+            "The visible song page did not navigate for the new track.");
+        page.Close();
+        Check(!page.Visible && ReaderField<WebView2>(reader, "view") == null && nextView.IsDisposed,
+            "Closing the manual page with lyrics off retained its WebView.");
+        Console.WriteLine("PASS current timing and lyrics off suppress the hidden view while offline fallback and manual navigation still work.");
     }
 
     [STAThread]

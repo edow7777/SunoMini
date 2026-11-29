@@ -183,7 +183,8 @@ static class LyricsConsentTests {
                 Set(form, "publicState", optedInSnapshot);
                 Check(!((string)Call(form, "StateWithLyricsDiagnostics")).Contains(manualText),
                     "the state endpoint also suppresses stale lines while revocation is applied");
-                Call(form, "FollowLyrics", song);
+                Call(form, "FollowLyrics", song, true, false);
+                Call(form, "FollowLyrics", song, false, true);
                 Check(Get(form, "lyricsReader") == null, "declined or revoked access cannot start the official reader");
             }
             using (var restarted = new LyricsConsentPlayer()) {

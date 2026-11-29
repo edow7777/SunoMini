@@ -44,15 +44,19 @@ public class TrackMedia {
     public string id {get;set;} public string video {get;set;} public string image {get;set;}
     public string coverStatus {get;set;} public string lyricsStatus {get;set;} public int lyricsHttpStatus {get;set;} public LyricLine[] lines {get;set;}
     public string lyricsSource {get;set;}
-    internal TrackMedia WithLocalLyrics(string trackId,LyricLine[] value,string source) {
+    internal TrackMedia WithTrackId(string trackId) {
         var copy=(TrackMedia)MemberwiseClone();
         copy.id=trackId;
+        return copy;
+    }
+    internal TrackMedia WithLocalLyrics(string trackId,LyricLine[] value,string source) {
+        var copy=WithTrackId(trackId);
         copy.lines=value;copy.lyricsStatus="ready";copy.lyricsSource=source;copy.lyricsHttpStatus=0;
         return copy;
     }
     internal TrackMedia WithConnectionStatus(string trackId,string status) {
-        var copy=(TrackMedia)MemberwiseClone();
-        copy.id=trackId;copy.lyricsStatus="mcp-"+status;
+        var copy=WithTrackId(trackId);
+        copy.lyricsStatus="mcp-"+status;
         return copy;
     }
 }
@@ -1076,14 +1080,20 @@ public class PlayerForm : Form {
         if(settings.officialLyricsConsent==true) {
             string songId=CurrentLyricsSongId();
             var localTimeline=localLyrics.Find(songId);
-            bool needsOnline=settings.lyricsEnabled&&lyricsAuthorization.IsConnected&&localTimeline==null&&
-                localLyrics.HasChecked(songId)&&(track.media==null||track.media.lines==null||track.media.lines.Length==0);
+            var media=track==null?null:track.media;
+            if(songId!=null&&media!=null&&media.id!=track.id) {
+                media=String.Equals(media.id,songId,StringComparison.OrdinalIgnoreCase)?media.WithTrackId(track.id):null;
+                publishedTrack=track.WithMedia(media);
+            }
+            bool hasPageTiming=media!=null&&media.lyricsStatus=="ready"&&media.lines!=null&&media.lines.Length>0;
+            bool needsFallback=settings.lyricsEnabled&&localLyrics.HasChecked(songId)&&localTimeline==null&&!hasPageTiming;
+            bool needsOnline=needsFallback&&lyricsAuthorization.IsConnected;
             var online=connectedLyrics.Find(needsOnline?songId:null);
             var measured=localTimeline!=null?localTimeline.Lines:online;
-            FollowLyrics(songId);
-            if(measured!=null)publishedTrack=track.WithMedia((track.media??new TrackMedia()).WithLocalLyrics(track.id,measured,localTimeline!=null?localTimeline.Source:"suno-mcp-live"));
+            FollowLyrics(songId,needsFallback&&online==null);
+            if(measured!=null)publishedTrack=track.WithMedia((media??new TrackMedia()).WithLocalLyrics(track.id,measured,localTimeline!=null?localTimeline.Source:"suno-mcp-live"));
             else if(needsOnline&&connectedLyrics.Status!=null)
-                publishedTrack=track.WithMedia((track.media??new TrackMedia()).WithConnectionStatus(songId,connectedLyrics.Status));
+                publishedTrack=track.WithMedia((media??new TrackMedia()).WithConnectionStatus(track.id,connectedLyrics.Status));
         }
         else if(track!=null&&track.media!=null) {
             track.media.lines=new LyricLine[0];
@@ -1205,14 +1215,16 @@ public class PlayerForm : Form {
         return documentReady&&!switching&&current!=null&&current.ready&&current.track!=null&&playlists.SelectedItem!=null&&
             NormalizeUrl(current.playlistUrl)==playlists.SelectedItem.Url&&Guid.TryParseExact(current.track.id,"D",out song)?song.ToString("D"):null;
     }
-    void FollowLyrics(string songId) {
+    void FollowLyrics(string songId,bool loadInBackground=false,bool showPage=false) {
         if(closing||settings.officialLyricsConsent!=true||playbackEnvironment==null)return;
-        if(lyricsReader==null&&songId!=null) {
+        if(lyricsReader==null&&(loadInBackground||showPage)&&songId!=null) {
             OfficialLyricsReader reader=null;
             reader=new OfficialLyricsReader(playbackEnvironment,(id,e)=>ReadLyricsResponse(e,reader,id));
             lyricsReader=reader;
         }
-        if(lyricsReader!=null)lyricsReader.Follow(songId);
+        if(lyricsReader==null)return;
+        if(showPage)lyricsReader.ShowPage(songId,coverWindow!=null&&coverWindow.Visible?(IWin32Window)coverWindow:this);
+        else lyricsReader.Follow(songId,loadInBackground);
     }
     void CloseLyricsReader() {
         var reader=lyricsReader;
@@ -1317,8 +1329,7 @@ public class PlayerForm : Form {
         if(settings.officialLyricsConsent!=true)return;
         string id=CurrentLyricsSongId();
         if(id==null){ShowSunoPage();return;}
-        FollowLyrics(id);
-        if(lyricsReader!=null)lyricsReader.ShowPage(coverWindow!=null&&coverWindow.Visible?(IWin32Window)coverWindow:this);
+        FollowLyrics(id,showPage:true);
     }
     void EnsureCoverWindow() {
         if(coverWindow!=null&&!coverWindow.IsDisposed)return;
