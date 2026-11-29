@@ -4,6 +4,7 @@ const source=fs.readFileSync(path.join(__dirname,'../player-bridge.js'),'utf8');
 function harness(kind='jp-div',disabled=false,drop=false){
  const ids=['11111111-2222-3333-4444-555555555555','aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'];
  let selected=-1,clicks=0,now=0;
+ const login={controls:[],compactControls:[],dialogs:[],signInPage:[]};
  const audio={paused:true,ended:false,seeking:false,playbackRate:1,currentTime:0,duration:120,readyState:0,networkState:0,error:null,currentSrc:'',src:'',volume:.5,play(){this.paused=false;return Promise.resolve();},pause(){this.paused=true;}};
  const rows=ids.map((id,i)=>{
   const trigger={getAttribute:n=>n==='aria-disabled'&&disabled?'true':null,click(){clicks++;if(drop)return;selected=i;audio.paused=false;audio.currentTime=1;audio.readyState=4;audio.networkState=1;audio.currentSrc='https://cdn1.suno.ai/synthetic-private.mp3';}};
@@ -18,7 +19,7 @@ function harness(kind='jp-div',disabled=false,drop=false){
   }};return row;
  });
  const list={getAttribute:()=>String(rows.length),querySelectorAll:s=>s==='[role="group"][data-clip-status]'?rows:[]};
- const document={addEventListener(){},querySelector(s){
+ const document={visibilityState:'visible',addEventListener(){},querySelector(s){
   if(s==='audio#active-audio-play')return audio;
   if(s==='main h1')return {textContent:'Synthetic private queue'};
   if(s==='a[aria-label^="プレイバー："][href*="/song/"]')return selected>=0?{getAttribute:()=>'/song/'+ids[selected],textContent:'Synthetic private title'}:null;
@@ -26,11 +27,34 @@ function harness(kind='jp-div',disabled=false,drop=false){
  },querySelectorAll(s){
   if(s==='main ul[aria-label]')return [list];
   if(s==='main ul a[href^="/song/"]')return rows.map(row=>row.querySelector('a[href^="/song/"]'));
+  if(s==='dialog[open], [role="dialog"]')return login.dialogs;
+  if(s.startsWith(':is([data-collapsed][data-show-content],'))return login.controls;
+  if(s==='div.sticky button:has(+ button)')return login.compactControls;
+  if(s.startsWith('main :is(h1, h2,'))return login.signInPage;
   return [];
  }};
- const context={window:{},document,location:{hostname:'suno.com',pathname:'/playlist/synthetic',href:'https://suno.com/playlist/synthetic'},URL,Date:{now:()=>now},console};
+ const context={window:{},document,location:{hostname:'suno.com',pathname:'/playlist/synthetic',href:'https://suno.com/playlist/synthetic'},URL,Date:{now:()=>now},console,
+  getComputedStyle:element=>({opacity:element.opacity})};
  vm.runInNewContext(source,context);
- return {app:context.window.SunoMini,audio,clicks:()=>clicks,advance(ms){now+=ms;}};
+ return {app:context.window.SunoMini,audio,login,document,clicks:()=>clicks,advance(ms){now+=ms;},navigate(pathname){
+  context.location.pathname=pathname;
+  context.location.href='https://suno.com'+pathname;
+ }};
+}
+function loginElement(innerText,{label=null,hiddenAncestor=false,rendered=true,opacity='1'}={}){
+ return {innerText,textContent:innerText,opacity,getAttribute:name=>name==='aria-label'?label:null,
+  closest:()=>hiddenAncestor?{}:null,checkVisibility({opacityProperty}){
+   return rendered && (!opacityProperty || (this.opacity !== '0' && this.parentElement?.opacity !== '0'));
+  }};
+}
+function loginDialog({heading=[],description=[],controls=[],animations=[],...options}={}){
+ const dialog={...loginElement('',options),getAnimations:()=>animations,querySelectorAll(selector){
+  if(selector==='p')return description;
+  if(selector==='button[aria-label]')return controls;
+  return heading;
+ }};
+ for(const child of [...heading,...description,...controls])child.parentElement=dialog;
+ return dialog;
 }
 let passed=0;function test(name,run){run();passed++;console.log('PASS '+name);}
 for(const kind of ['jp-div','jp-button','en-div'])test(kind+' playback trigger reaches real bridge state',()=>{
@@ -56,5 +80,110 @@ test('playback samples the audio clock and suppresses prediction on a stall, pau
  h.audio.seeking=true;h.audio.currentTime=0.5;track=h.app.state().track;assert.equal(track.position,0.5);assert.equal(track.positionRate,0);
  h.audio.seeking=false;h.audio.readyState=2;h.audio.currentTime=0.6;assert.equal(h.app.state().track.positionRate,0);
  h.audio.paused=true;h.audio.readyState=4;h.audio.currentTime=0.7;assert.equal(h.app.state().track.positionRate,0);
+});
+test('visible English and Japanese navigation login controls identify guest playback pages',()=>{
+ const h=harness();
+ assert.equal(h.app.state().sunoLoginState,'');
+ h.login.controls=[loginElement(' Log\n in ')];
+ assert.equal(h.app.state().sunoLoginState,'signed-out');
+ for(const route of ['/album/synthetic','/song/synthetic']){
+  h.navigate(route);
+  h.login.controls=[loginElement('',{label:'ログイン'})];
+  assert.equal(h.app.state().sunoLoginState,'signed-out');
+ }
+});
+test('the unlabelled compact guest header requires a visible Open App sibling',()=>{
+ const h=harness();
+ const compactControl=loginElement('Log in');
+ h.login.compactControls=[compactControl];
+ compactControl.nextElementSibling=loginElement('Learn more');
+ assert.equal(h.app.state().sunoLoginState,'');
+ compactControl.nextElementSibling=loginElement('Open App',{rendered:false});
+ assert.equal(h.app.state().sunoLoginState,'');
+ compactControl.nextElementSibling=loginElement('Open App');
+ assert.equal(h.app.state().sunoLoginState,'signed-out');
+});
+test('Suno welcome dialog requires its account text and a visible provider button',()=>{
+ const h=harness();
+ const heading=[loginElement('Ready to make music?')];
+ const description=[loginElement('Create an account to get started')];
+ const provider=loginElement('',{label:'Continue with Phone'});
+ const cookieDialog=loginDialog({heading:[loginElement('We use cookies')]});
+ h.login.dialogs=[cookieDialog,loginDialog({heading,description})];
+ assert.equal(h.app.state().sunoLoginState,'');
+ h.login.dialogs=[loginDialog({heading,description,controls:[loginElement('',{label:'Continue with Apple',rendered:false})]})];
+ assert.equal(h.app.state().sunoLoginState,'');
+ h.login.dialogs=[loginDialog({heading,description}),loginDialog({controls:[provider]})];
+ assert.equal(h.app.state().sunoLoginState,'');
+ h.login.dialogs=[cookieDialog,loginDialog({heading,description,controls:[provider]})];
+ assert.equal(h.app.state().sunoLoginState,'signed-out');
+});
+test('only the known running modal entrance may remain unpainted in a hidden WebView',()=>{
+ const h=harness();
+ const opening={animationName:'slide-in-modal',playState:'running'};
+ const options={
+  heading:[loginElement('Ready to make music?')],
+  description:[loginElement('Create an account to get started')],
+  controls:[loginElement('',{label:'Continue with Google'})],
+  animations:[opening],
+  opacity:'0',
+ };
+ h.login.dialogs=[loginDialog(options)];
+ assert.equal(h.app.state().sunoLoginState,'');
+ h.document.visibilityState='hidden';
+ assert.equal(h.app.state().sunoLoginState,'signed-out');
+ opening.playState='finished';
+ assert.equal(h.app.state().sunoLoginState,'');
+ opening.playState='running';
+ options.controls[0].opacity='0';
+ assert.equal(h.app.state().sunoLoginState,'');
+ options.controls[0].opacity='1';
+ h.login.dialogs=[loginDialog({...options,hiddenAncestor:true})];
+ assert.equal(h.app.state().sunoLoginState,'');
+ h.login.dialogs=[loginDialog({...options,rendered:false})];
+ assert.equal(h.app.state().sunoLoginState,'');
+});
+test('explicit playback gate takes precedence and clears as the DOM changes',()=>{
+ const h=harness();
+ h.login.controls=[loginElement('Log in')];
+ h.login.dialogs=[loginDialog({heading:[loginElement('Sign up to keep listening')]})];
+ assert.equal(h.app.state().sunoLoginState,'playback-limited');
+ h.login.dialogs=[loginDialog({description:[loginElement('Create a free account to hear the rest of this song.')]})];
+ assert.equal(h.app.state().sunoLoginState,'playback-limited');
+ h.login.dialogs=[loginDialog({heading:[loginElement('聴き続けるには、アカウントを作成してください')]})];
+ assert.equal(h.app.state().sunoLoginState,'playback-limited');
+ h.login.dialogs=[];
+ assert.equal(h.app.state().sunoLoginState,'signed-out');
+ h.login.controls=[];
+ assert.equal(h.app.state().sunoLoginState,'');
+});
+test('hidden controls, unrelated prompts and audio errors do not imply signed out',()=>{
+ const h=harness();
+ h.login.controls=[
+  loginElement('Log in',{hiddenAncestor:true}),
+  loginElement('Log in',{rendered:false}),
+  {...loginElement(''),textContent:'Log in'},
+  loginElement('Log in to comment'),
+ ];
+ h.login.dialogs=[
+  loginDialog({label:'Sign up to keep listening',hiddenAncestor:true}),
+  loginDialog({heading:[loginElement('Sign up to keep listening',{rendered:false}),loginElement('Log in to like this song'),loginElement('Log in')]}),
+ ];
+ h.audio.error={code:3};
+ assert.equal(h.app.state().sunoLoginState,'');
+});
+test('navigation clears stale playback evidence and requires a visible official sign-in screen',()=>{
+ const h=harness();
+ const signInDialog=loginDialog({heading:[loginElement('Sign in to Suno')]});
+ h.login.dialogs=[signInDialog];
+ assert.equal(h.app.state().sunoLoginState,'signed-out');
+ h.login.dialogs=[signInDialog,loginDialog({label:'Sign up to keep listening'})];
+ assert.equal(h.app.state().sunoLoginState,'playback-limited');
+ h.navigate('/signin');
+ assert.equal(h.app.state().sunoLoginState,'');
+ h.login.signInPage=[loginElement('Sign in')];
+ assert.equal(h.app.state().sunoLoginState,'signed-out');
+ h.navigate('/oauth/authorize');
+ assert.equal(h.app.state().sunoLoginState,'');
 });
 console.log(JSON.stringify({suite:'playback-row-compatibility',passed,failed:0,syntheticOnly:true}));

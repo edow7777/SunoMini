@@ -414,6 +414,7 @@ public class PlaybackDiagnostics {
 }
 public class Snapshot {
     public string queueToken { get; set; }
+    public string sunoLoginState { get; set; }
     public string playlistUrl {get;set;}
     public string playlistTitle { get; set; }
     public int expected { get; set; }
@@ -498,6 +499,8 @@ public class PlayerForm : Form {
     readonly ModernButton minimize = new ModernButton(), close = new ModernButton();
     readonly ModernButton theme = new ModernButton();
     readonly Label status = new Label(), title = new Label(), artist = new Label(), time = new Label(), caption = new Label();
+    readonly Label sunoLoginNotice = new Label();
+    readonly ModernButton sunoLoginAction = new ModernButton();
     readonly ModernCover cover = new ModernCover();
     readonly ModernSlider seek = new ModernSlider();
     readonly VolumeControls volumeControls=new VolumeControls();
@@ -605,6 +608,11 @@ public class PlayerForm : Form {
         SetupButton(remove,"削除",0,0,58,40); remove.AccessibleName="選択中のPlaylist / Albumを登録から削除";
         remove.Click+=async delegate {await RemoveSelectedPlaylist(true);};
         SetupLabel(status,"準備中…",muted,9);
+        SetupLabel(sunoLoginNotice,"",ForeColor,9);
+        sunoLoginNotice.TextAlign=ContentAlignment.MiddleLeft;
+        SetupButton(sunoLoginAction,"SUNO画面",0,0,92,26);
+        sunoLoginAction.AccessibleName="SUNO画面でログイン";
+        sunoLoginAction.Click+=delegate { ShowSunoPage(); };
         cover.SizeMode=PictureBoxSizeMode.Zoom; cover.BackColor=panel; Controls.Add(cover);
         cover.Cursor=Cursors.Hand; cover.AccessibleName="歌詞カバーを開く"; tips.SetToolTip(cover,"クリックして動くカバーと同期歌詞を開く");
         cover.Click+=async delegate {await OpenCover();};
@@ -707,6 +715,7 @@ public class PlayerForm : Form {
     void ToggleTheme(){settings.lightTheme=!settings.lightTheme;ApplyTheme();Save();}
     void ApplyTheme() {
         Skin.SetTheme(settings.lightTheme);Skin.ApplyTheme(this);
+        sunoLoginNotice.ForeColor=Skin.IsLight?Color.FromArgb(122,50,0):Color.FromArgb(255,196,132);
         theme.Glyph=Skin.IsLight?"moon":"sun";
         theme.AccessibleName=Skin.IsLight?"ナイトモードに切り替え":"白ベースに切り替え";
         tips.SetToolTip(theme,theme.AccessibleName);
@@ -716,6 +725,14 @@ public class PlayerForm : Form {
     }
     void SetupButton(Button button,string text,int x,int y,int width,int height) { button.Text=text; button.AccessibleName=text; button.Bounds=new Rectangle(x,y,width,height); button.FlatStyle=FlatStyle.Flat; button.FlatAppearance.BorderSize=0; button.BackColor=panel; button.ForeColor=ForeColor; button.Cursor=Cursors.Hand; tips.SetToolTip(button,text); Controls.Add(button); }
     void SetupLabel(Label label,string text,Color color,float size) { label.Text=text; label.ForeColor=color; label.BackColor=Color.Transparent; label.Font=new Font("Yu Gothic UI",size); Controls.Add(label); }
+    void UpdateSunoLoginNotice(string state) {
+        string message=state=="playback-limited"?"再生を続けるにはSUNOにログインしてください":
+            state=="signed-out"?"SUNOに未ログインです":"";
+        if(sunoLoginNotice.Text==message)return;
+        sunoLoginNotice.Text=message;
+        sunoLoginAction.AccessibleDescription=message;
+        LayoutControls();
+    }
     string PlaybackOptions() {return json.Serialize(new {repeatMode=settings.repeatMode,shuffle=settings.shuffle,volume=settings.volume});}
     async Task SetPlaybackModes(bool random,string mode) {
         settings.shuffle=random;settings.repeatMode=mode;settings.NormalizeModes();settingsVersion++;
@@ -746,8 +763,13 @@ public class PlayerForm : Form {
         compact.SetBounds(width-68,46,42,26);minimize.SetBounds(headerWidth-91,12,32,30);close.SetBounds(headerWidth-52,12,32,30);
         playlists.SetBounds(24,122,width-204,40); add.SetBounds(width-172,122,82,40); remove.SetBounds(width-82,122,58,40);
         status.SetBounds(28,169,width-56,20);
-        cover.SetBounds(38,207,128,128); caption.SetBounds(186,209,width-221,18);
-        title.SetBounds(183,234,width-218,65); artist.SetBounds(186,308,width-221,23);
+        bool loginNoticeVisible=!sunoTabSelected&&sunoLoginNotice.Text.Length>0;
+        sunoLoginNotice.Visible=sunoLoginAction.Visible=loginNoticeVisible;
+        sunoLoginNotice.SetBounds(28,192,width-160,26);
+        sunoLoginAction.SetBounds(width-120,192,92,26);
+        cover.Bounds=loginNoticeVisible?new Rectangle(48,231,108,108):new Rectangle(38,207,128,128);
+        caption.SetBounds(186,loginNoticeVisible?229:209,width-221,18);
+        title.SetBounds(183,loginNoticeVisible?249:234,width-218,loginNoticeVisible?52:65); artist.SetBounds(186,308,width-221,23);
         seek.SetBounds(34,354,width-68,20); time.SetBounds(40,378,width-80,20);
         previous.SetBounds(width/2-105,409,42,42); play.SetBounds(width/2-30,399,60,60); next.SetBounds(width/2+63,409,42,42);
         shuffle.SetBounds(width/2-184,409,42,42);repeat.SetBounds(width/2+142,409,42,42);
@@ -782,7 +804,10 @@ public class PlayerForm : Form {
         if(WindowState==FormWindowState.Minimized||ClientSize.Width<=1||ClientSize.Height<=1)return;
         base.OnPaint(e); Graphics g=e.Graphics; g.SmoothingMode=SmoothingMode.AntiAlias;
         Skin.Line(g,new RectangleF(.5f,.5f,ClientSize.Width-1,ClientSize.Height-1),18,Skin.Edge);
-        if(!sunoTabSelected)Skin.Fill(g,new RectangleF(24,195,PlayerWidth-48,151),18,panel);
+        if(!sunoTabSelected) {
+            int cardTop=sunoLoginNotice.Text.Length>0?222:195;
+            Skin.Fill(g,new RectangleF(24,cardTop,PlayerWidth-48,346-cardTop),18,panel);
+        }
         Skin.Glyph(g,"brand",new Rectangle(27,25,26,28),mint);
         using(Font brand=new Font("Segoe UI",11,FontStyle.Bold)) TextRenderer.DrawText(g,"SUNO MINI",brand,new Rectangle(67,20,180,23),ForeColor);
         using(Font sub=new Font("Segoe UI",7.2f)) TextRenderer.DrawText(g,"PLAYLIST / ALBUM PLAYER  ·  v" + Program.ReleaseVersion,sub,new Rectangle(68,43,210,16),muted);
@@ -886,6 +911,7 @@ public class PlayerForm : Form {
         await NavigateSelected();
     }
     void ShowEmptyLibrary() {
+        UpdateSunoLoginNotice(null);
         current=null;trackSignature="";tracks.Items.Clear();publicState="{\"connected\":false,\"track\":null}";
         title.Text="Playlist / Albumを登録";artist.Text="URL登録から追加できます";caption.Text="YOUR PLAYLISTS";
         status.Text="登録したPlaylist / Albumはありません。";status.ForeColor=muted;queueLabel.Text="プレイリスト   /   00 TRACKS";
@@ -936,6 +962,7 @@ public class PlayerForm : Form {
         web.CoreWebView2.NavigationStarting += delegate(object sender,CoreWebView2NavigationStartingEventArgs e) {
             Uri uri;if(e.Uri!="about:blank"&&(!Uri.TryCreate(e.Uri,UriKind.Absolute,out uri)||uri.Scheme!="https")){e.Cancel=true;return;}
             activeNavigationId=e.NavigationId;documentVersion++;documentReady=false;if(lyricsOutputAllowed)lyricsObservation.BeginDocument();ResetPlaybackBootstrap();
+            UpdateSunoLoginNotice(null);
             FollowLyrics(null);
             current=null;previous.Enabled=play.Enabled=next.Enabled=false;RefreshModeControls();publicState="{\"connected\":false,\"track\":null}";
         };
@@ -1015,6 +1042,7 @@ public class PlayerForm : Form {
         if(!initialized) return;
         switching=true;int version=++navigationVersion;
         ResetPlaybackBootstrap();
+        UpdateSunoLoginNotice(null);
         documentReady=false;
         FollowLyrics(null);
         previous.Enabled=play.Enabled=next.Enabled=false;current=null;RefreshModeControls();
@@ -1047,24 +1075,39 @@ public class PlayerForm : Form {
     async Task Poll() {
         if(!initialized||!documentReady||polling||switching||closing||playlists.SelectedItem==null) return;
         polling=true;int version=navigationVersion,optionsVersion=settingsVersion,document=documentVersion;
+        Func<bool> isCurrent=()=>!closing&&documentReady&&document==documentVersion&&version==navigationVersion&&optionsVersion==settingsVersion&&playlists.SelectedItem!=null;
         try {
             object raw=await Run("state("+PlaybackOptions()+")");
-            if(!documentReady||document!=documentVersion||version!=navigationVersion||optionsVersion!=settingsVersion||playlists.SelectedItem==null) return;
-            if(raw==null||raw.ToString()=="null") { current=null;FollowLyrics(null);publicState="{\"connected\":false,\"track\":null}"; status.Text="SUNO画面で読み込み状態を確認してください。"; return; }
-            Snapshot snapshot=json.Deserialize<Snapshot>(raw.ToString()); if(snapshot==null) return;
-            if(NormalizeUrl(snapshot.playlistUrl)!=playlists.SelectedItem.Url) {current=null;FollowLyrics(null);publicState="{\"connected\":false,\"track\":null}";return;}
-            current=snapshot; Render();ObservePlaybackActivation(snapshot);
+            if(!isCurrent())return;
+            Snapshot snapshot=raw==null||raw.ToString()=="null"?null:json.Deserialize<Snapshot>(raw.ToString());
+            if(!ApplyPlaybackSnapshot(snapshot))return;
             if(qaDirectory!=null && !snapshot.ready) {
                 string diagnostic=await web.CoreWebView2.ExecuteScriptAsync("({title:document.title,url:location.origin+location.pathname,width:innerWidth,height:innerHeight,visibility:document.visibilityState,text:document.body?document.body.innerText.slice(0,2000):''})");
                 File.WriteAllText(Path.Combine(qaDirectory,"suno-load-diagnostic.json"),diagnostic,new UTF8Encoding(false));
             }
-        } catch(Exception e) { publicState=json.Serialize(new {connected=false,track=(Track)null,error=e.Message}); status.Text="曲情報を取得できません: "+e.Message; }
+        } catch(Exception e) {
+            if(isCurrent()) {
+                UpdateSunoLoginNotice(null);
+                publicState=json.Serialize(new {connected=false,track=(Track)null,error=e.Message}); status.Text="曲情報を取得できません: "+e.Message;
+            }
+        }
         finally { polling=false; }
+    }
+    bool ApplyPlaybackSnapshot(Snapshot snapshot) {
+        // A same-site page can report the login state without being the selected playlist.
+        UpdateSunoLoginNotice(snapshot==null?null:snapshot.sunoLoginState);
+        if(snapshot==null||NormalizeUrl(snapshot.playlistUrl)!=playlists.SelectedItem.Url) {
+            current=null;FollowLyrics(null);publicState="{\"connected\":false,\"track\":null}";
+            if(snapshot==null)status.Text="SUNO画面で読み込み状態を確認してください。";
+            return false;
+        }
+        current=snapshot;Render();ObservePlaybackActivation(snapshot);
+        return true;
     }
     void Render() {
         int count=current.tracks==null?0:current.tracks.Length;
         queueLabel.Text=(current.playlistUrl!=null&&current.playlistUrl.Contains("/album/")?"ALBUM":"PLAYLIST")+"   /   "+PlayableCount+" ON · "+(count-PlayableCount)+" OFF";
-        status.Text=!String.IsNullOrEmpty(current.error)?current.error:current.ready&&PlayableCount==0?"全曲OFFです。目マークまたはSpaceでONに戻してください。":current.ready?"● 接続済み  ·  "+PlayableCount+"曲ON  ·  "+(settings.shuffle?"ランダム再生":"登録順で再生"):"読み込み中  "+count+" / "+current.expected+"曲  — SUNO画面で確認できます";
+        status.Text=!String.IsNullOrEmpty(current.error)?current.error:current.ready&&PlayableCount==0?"全曲OFFです。目マークまたはSpaceでONに戻してください。":current.ready?"● 曲一覧を取得済み  ·  "+PlayableCount+"曲ON  ·  "+(settings.shuffle?"ランダム再生":"登録順で再生"):"読み込み中  "+count+" / "+current.expected+"曲  — SUNO画面で確認できます";
         status.ForeColor=current.ready?mint:muted;
         play.Enabled=current.ready&&PlayableCount>0;previous.Enabled=current.ready&&current.canPrevious;next.Enabled=current.ready&&current.canNext;
         if(current.ready&&playlists.SelectedItem!=null&&!String.IsNullOrWhiteSpace(current.playlistTitle)) {

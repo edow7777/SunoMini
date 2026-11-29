@@ -2,6 +2,90 @@
   if (location.hostname !== 'suno.com' && location.hostname !== 'www.suno.com') return;
   if (window.SunoMini) return;
   const clean = value => typeof value === 'string' ? value.trim() : '';
+  const signInLabel = /^(?:log in|sign in|ログイン|サインイン)$/i;
+  const sunoSignInHeading = /^(?:(?:log in|sign in) to suno|sunoに(?:ログイン|サインイン))$/i;
+  const openAppLabel = /^(?:open app|アプリを開く)$/i;
+  const playbackGateHeading = /^(?:sign up to keep listening|聴き続けるには[、,]?\s*(?:無料で)?(?:登録|サインアップ|アカウントを作成)(?:してください)?)[.。]?$/i;
+  const playbackGateDescription = /^(?:create a free account to hear the rest of this song|この曲の続きを聴くには[、,]?\s*無料アカウントを作成してください)[.。]?$/i;
+  const guestWelcomeHeading = /^(?:ready to make music|音楽を作る準備はできましたか)[?？]$/i;
+  const guestWelcomeDescription = /^(?:create an account to get started|アカウントを作成して始めましょう)[.。]?$/i;
+  const authProviderLabel = /^(?:continue with (?:google|apple|phone)|(?:google|apple|電話番号)で続行)$/i;
+  const normalizeLabel = value => clean(value).replace(/\s+/g, ' ');
+  const elementLabel = element => normalizeLabel(element.getAttribute('aria-label') || element.innerText);
+  function visible(element, openingDialog = null) {
+    if (element.closest('[hidden], [aria-hidden="true"], [inert]')) return false;
+    if (!element.checkVisibility) return element.getClientRects().length > 0 && getComputedStyle(element).visibility === 'visible';
+    if (!element.checkVisibility({visibilityProperty: true, opacityProperty: !openingDialog})) return false;
+    if (openingDialog) {
+      for (let ancestor = element; ancestor; ancestor = ancestor.parentElement) {
+        if (ancestor !== openingDialog && getComputedStyle(ancestor).opacity === '0') return false;
+      }
+    }
+    return true;
+  }
+  function visibleLoginControl(element) {
+    const label = element.getAttribute('aria-label') || element.textContent;
+    return signInLabel.test(normalizeLabel(label)) && visible(element) && signInLabel.test(elementLabel(element));
+  }
+  function sunoLoginState() {
+    if (/^\/(?:auth\/)?(?:log-?in|sign-?in)\/?$/i.test(location.pathname)) {
+      for (const element of document.querySelectorAll('main :is(h1, h2, [role="heading"], button, [role="button"])')) {
+        const label = elementLabel(element);
+        if ((signInLabel.test(label) || sunoSignInHeading.test(label)) && visible(element)) return 'signed-out';
+      }
+      return '';
+    }
+    if (!/^\/(?:playlist|album|song)\/[^/]+\/?$/.test(location.pathname)) return '';
+    let visibleSignIn = false;
+    for (const dialog of document.querySelectorAll('dialog[open], [role="dialog"]')) {
+      let openingDialog = null;
+      if (!visible(dialog)) {
+        // WebView2 can hold this entrance animation at opacity zero until the SUNO tab is shown.
+        if (document.visibilityState !== 'hidden' ||
+            !dialog.getAnimations?.().some(animation => animation.animationName === 'slide-in-modal' && animation.playState === 'running') ||
+            !visible(dialog, dialog)) continue;
+        openingDialog = dialog;
+      }
+      const dialogLabel = normalizeLabel(dialog.getAttribute('aria-label'));
+      if (playbackGateHeading.test(dialogLabel)) return 'playback-limited';
+      if (sunoSignInHeading.test(dialogLabel)) visibleSignIn = true;
+      let welcome = guestWelcomeHeading.test(dialogLabel);
+      for (const heading of dialog.querySelectorAll('h1, h2, h3, [role="heading"]')) {
+        if (!visible(heading, openingDialog)) continue;
+        const label = elementLabel(heading);
+        if (playbackGateHeading.test(label)) return 'playback-limited';
+        if (sunoSignInHeading.test(label)) visibleSignIn = true;
+        if (guestWelcomeHeading.test(label)) welcome = true;
+      }
+      let createAccount = false;
+      for (const description of dialog.querySelectorAll('p')) {
+        if (!visible(description, openingDialog)) continue;
+        const label = elementLabel(description);
+        if (playbackGateDescription.test(label)) return 'playback-limited';
+        if (guestWelcomeDescription.test(label)) createAccount = true;
+      }
+      if (welcome && createAccount) {
+        for (const control of dialog.querySelectorAll('button[aria-label]')) {
+          if (authProviderLabel.test(normalizeLabel(control.getAttribute('aria-label'))) && visible(control, openingDialog)) {
+            visibleSignIn = true;
+            break;
+          }
+        }
+      }
+    }
+    if (visibleSignIn) return 'signed-out';
+    const navigation = ':is([data-collapsed][data-show-content], nav, aside, header, [role="navigation"], [role="banner"])';
+    for (const control of document.querySelectorAll(navigation + ' :is(button, [role="button"], a[href^="/sign-in"], a[href^="/login"])')) {
+      if (visibleLoginControl(control)) return 'signed-out';
+    }
+    // The compact guest header has no landmark. Its login button sits beside Open App.
+    for (const control of document.querySelectorAll('div.sticky button:has(+ button)')) {
+      if (!visibleLoginControl(control)) continue;
+      const openApp = control.nextElementSibling;
+      if (openAppLabel.test(elementLabel(openApp)) && visible(openApp)) return 'signed-out';
+    }
+    return '';
+  }
   const bar = part => document.querySelector(`[aria-label^="Playbar: ${part}"]`);
   const audio = () => document.querySelector('audio#active-audio-play');
   const mediaUrl = image => clean(image?.currentSrc) || clean(image?.src) || clean(image?.getAttribute?.('data-src')) || clean(image?.getAttribute?.('src'));
@@ -308,6 +392,7 @@
     };
     return {
       playbackDiagnostics,
+      sunoLoginState: sunoLoginState(),
       playlistUrl: 'https://' + location.hostname + location.pathname,
       playlistTitle: clean(document.querySelector('main h1')?.textContent), expected,
       queueToken: queueToken(),
