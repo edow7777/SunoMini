@@ -7,7 +7,7 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 public sealed class CoverWindow : Form {
-    const string Url=PlayerForm.CoverObsUrl;
+    const string LocalUrl=PlayerForm.CoverObsUrl+"#player";
     readonly WebView2 visual=new WebView2();
     readonly string data;
     Task initialization;
@@ -19,7 +19,7 @@ public sealed class CoverWindow : Form {
     readonly Panel content=new Panel{Dock=DockStyle.Fill};
     readonly Panel toolbar=new Panel{Dock=DockStyle.Top,Height=78,BackColor=Skin.Background};
     readonly Panel transport=new Panel{Dock=DockStyle.Bottom,Height=190,BackColor=Skin.Background};
-    readonly ModernButton copy=new ModernButton(),retry=new ModernButton(),login=new ModernButton();
+    readonly ModernButton copy=new ModernButton(),suno=new ModernButton();
     readonly ModernButton docking=new ModernButton();
     readonly ModernButton fold=new ModernButton();
     readonly ModernButton theme=new ModernButton();
@@ -44,7 +44,7 @@ public sealed class CoverWindow : Form {
     }
     public event Action ControlsCollapsedChanged;
     public event Action ThemeRequested;
-    public event Action DockRequested,RetryLyricsRequested,LoginRequested;
+    public event Action DockRequested,SunoRequested;
     public event Action<string> TransportRequested;
     public event Action ShuffleRequested,RepeatRequested,LyricsRequested;
     public CoverWindow(string dataDirectory) {
@@ -53,7 +53,7 @@ public sealed class CoverWindow : Form {
         StartPosition=FormStartPosition.CenterScreen; BackColor=Skin.Background; ForeColor=Skin.Ink;
         Font=new Font("Yu Gothic UI",9);
         copy.Text="正方形OBS URL";copy.AccessibleName="正方形Cover＋歌詞のOBS URLをコピー・640×640";copy.BackColor=Skin.Surface;copy.ForeColor=Skin.Ink;
-        copy.Click+=delegate {Clipboard.SetText(Url);copy.Text="コピー済み";};
+        copy.Click+=delegate {Clipboard.SetText(PlayerForm.CoverObsUrl);copy.Text="コピー済み";};
         tips.SetToolTip(copy,"正方形Cover＋歌詞用。OBSブラウザーソースは幅640・高さ640に設定してください。");
         top.Text="最前面";top.Bounds=new Rectangle(154,9,88,26);top.BackColor=Skin.Background;top.ForeColor=Skin.Muted;
         top.CheckedChanged+=delegate {if(!embedded)TopMost=top.Checked;};
@@ -63,13 +63,10 @@ public sealed class CoverWindow : Form {
         docking.Text="本体と合体";docking.BackColor=Skin.Surface;docking.ForeColor=Skin.Ink;
         docking.AccessibleName="本体と合体 / 分離";toolbar.Controls.Add(docking);
         docking.Click+=delegate{if(DockRequested!=null)DockRequested();};
-        retry.Text="歌詞を再取得";retry.AccessibleName="歌詞だけを再取得";retry.BackColor=Skin.Surface;retry.ForeColor=Skin.Ink;
-        login.Text="SUNOログイン";login.AccessibleName="再生用SUNO画面を開く";login.BackColor=Skin.Surface;login.ForeColor=Skin.Ink;
-        retry.Click+=delegate{if(RetryLyricsRequested!=null)RetryLyricsRequested();};
-        login.Click+=delegate{if(LoginRequested!=null)LoginRequested();};
-        tips.SetToolTip(retry,"本体のログイン状態を使って歌詞だけを再取得します。曲は再読み込みしません。");
-        tips.SetToolTip(login,"本体と同じ再生用SUNO画面を開きます。別のログイン画面は作りません。");
-        toolbar.Controls.Add(retry);toolbar.Controls.Add(login);
+        suno.Text="公式の歌詞を開く";suno.AccessibleName=suno.Text;suno.BackColor=Skin.Surface;suno.ForeColor=Skin.Ink;
+        suno.Click+=delegate{if(SunoRequested!=null)SunoRequested();};
+        tips.SetToolTip(suno,"再生中の曲をSUNO公式ページで開きます。許可は本体の「歌詞設定」で変更できます。");
+        toolbar.Controls.Add(suno);
         toolbar.Resize+=delegate{ArrangeControls();};
         visual.Dock=DockStyle.Fill;visual.DefaultBackgroundColor=Skin.Background;
         ModernButton[] buttons={shuffle,previous,play,stop,next,repeat};
@@ -98,8 +95,8 @@ public sealed class CoverWindow : Form {
         try {
             bool collapsed=!embedded&&controlsCollapsed;
             top.Visible=docking.Visible=theme.Visible=!embedded;
-            copy.Visible=retry.Visible=!collapsed;
-            login.Visible=!embedded&&!collapsed;
+            copy.Visible=!collapsed;
+            suno.Visible=!collapsed;
             ModernButton[] buttons={shuffle,previous,play,stop,next,repeat};
             int left=(transport.Width-306)/2;
             for(int i=0;i<buttons.Length;i++){buttons[i].Visible=!embedded&&!collapsed;buttons[i].SetBounds(left+i*52,8,46,42);}
@@ -110,8 +107,7 @@ public sealed class CoverWindow : Form {
             toolbar.Height=embedded||collapsed?44:78;transport.Height=embedded?44:collapsed?36:190;
             copy.SetBounds(10,embedded?7:43,embedded?176:120,embedded?30:28);
             top.SetBounds(10,9,84,26);theme.SetBounds(104,7,32,30);
-            retry.SetBounds(embedded?194:138,embedded?7:43,embedded?138:98,embedded?30:28);
-            login.SetBounds(244,43,Math.Max(80,Math.Min(118,toolbar.Width-254)),28);docking.SetBounds(toolbar.Width-108,7,98,30);
+            suno.SetBounds(embedded?194:138,embedded?7:43,138,embedded?30:28);docking.SetBounds(toolbar.Width-108,7,98,30);
             if(embedded)lyrics.SetBounds((transport.Width-140)/2,9,140,26);
             else lyrics.SetBounds(10,transport.Height-31,122,26);
             fold.SetBounds(transport.Width-140,transport.Height-33,132,30);
@@ -160,7 +156,7 @@ public sealed class CoverWindow : Form {
         visual.CoreWebView2.Settings.IsWebMessageEnabled=false;
         visual.CoreWebView2.Settings.AreDevToolsEnabled=false;
         visual.CoreWebView2.Settings.AreDefaultContextMenusEnabled=false;
-        visual.CoreWebView2.NavigationStarting+=delegate(object sender,CoreWebView2NavigationStartingEventArgs e) {if(e.Uri!=Url) e.Cancel=true;};
+        visual.CoreWebView2.NavigationStarting+=delegate(object sender,CoreWebView2NavigationStartingEventArgs e) {if(e.Uri!=LocalUrl) e.Cancel=true;};
         visual.CoreWebView2.NewWindowRequested+=delegate(object sender,CoreWebView2NewWindowRequestedEventArgs e) {e.Handled=true;};
         visual.CoreWebView2.PermissionRequested+=delegate(object sender,CoreWebView2PermissionRequestedEventArgs e) {
             Uri origin;
@@ -168,7 +164,7 @@ public sealed class CoverWindow : Form {
             e.State=ownPage&&e.PermissionKind==CoreWebView2PermissionKind.Autoplay?CoreWebView2PermissionState.Allow:CoreWebView2PermissionState.Deny;
         };
         await visual.CoreWebView2.Profile.SetPermissionStateAsync(CoreWebView2PermissionKind.Autoplay,"http://127.0.0.1:9865",CoreWebView2PermissionState.Allow);
-        visual.CoreWebView2.Navigate(Url);
+        visual.CoreWebView2.Navigate(LocalUrl);
     }
     public Task<string> Script(string script) {return visual.CoreWebView2.ExecuteScriptAsync(script);}
     public async Task CapturePreview(string path) {using(var file=File.Create(path)) await visual.CoreWebView2.CapturePreviewAsync(CoreWebView2CapturePreviewImageFormat.Png,file);}

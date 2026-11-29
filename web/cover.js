@@ -1,6 +1,7 @@
 (() => {
   'use strict';
   const $ = id => document.getElementById(id);
+  const localCover = window.location?.hash === '#player';
   let video = $('motion');
   let track = null, lastGood = 0, song = '', image = '', motion = '', lineKey = '';
   let connectionStatus = 'waiting', displayError = false, pollPending = false, pollTimer;
@@ -215,19 +216,16 @@
         $('next').textContent = lines[current.index + 1]?.text || '';
         $('current').textContent = line?.text || '';
       }
-      const status = track.media?.lyricsStatus || 'loading';
-      $('message').textContent = lines.length ? (current.index < 0 ? 'INTRO' : !current.active && position - lines[current.index].end > 3 ? 'INSTRUMENTAL' : '') :
+      const status = (track.media?.id === track.id && track.media.lyricsStatus) || 'waiting';
+      $('message').textContent = lines.length ? (current.index < 0 ? 'INTRO' : !current.active && position - lines[current.index].end > 3 ? 'INSTRUMENTAL' : '') : localCover ?
         ({
-          loading: '歌詞を読み込み中…',
-          refreshing: 'SUNOの認証を更新しています…',
-          login: '本体の「SUNO画面」でログインしてください',
-          auth: 'SUNOの認証を確認できません。本体の「SUNO画面」を確認してください',
-          forbidden: 'SUNO側で歌詞の取得が拒否されました（403）',
-          'rate-limited': 'アクセス制限中です。時間を置いて自動で再取得します',
-          'session-unavailable': '本体のSUNO画面で、この曲の歌詞を一度開いてください',
-          error: '歌詞を取得できませんでした。自動で再試行します',
+          waiting: '同期歌詞を待っています。表示されない場合は、本体の歌詞カバーで「公式の歌詞を開く」を選んでください',
+          auth: 'SUNOがログインを求めています。本体の「SUNO画面」を確認してください',
+          forbidden: 'SUNO側でこの曲の歌詞の表示が拒否されました（403）',
+          'rate-limited': 'SUNO側でアクセスが制限されています。時間を置いてSUNO画面を確認してください',
+          error: 'SUNOから歌詞を受け取れませんでした。本体の「SUNO画面」を確認してください',
           unavailable: 'この曲の同期歌詞はありません'
-        }[status] || '同期歌詞の取得状態を確認してください');
+        }[status] || '同期歌詞の取得状態を確認してください') : '';
       $('time').textContent = time(position); $('duration').textContent = time(track.duration);
       $('progress').style.width = `${track.duration ? position / track.duration * 100 : 0}%`;
     }

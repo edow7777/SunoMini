@@ -56,7 +56,7 @@ static class WindowLayoutTests {
                 Check(cover.ControlsCollapsed&&settings.coverControlsCollapsed,"fold button persists the collapsed state");
                 Check(!cover.VolumePanel.Visible&&!Get<Control>(cover,"play").Visible,"fold hides transport and volume");
                 Check(Get<Control>(cover,"lyrics").Visible&&Get<Control>(cover,"fold").Visible,"fold preserves lyrics switch and expand button");
-                Check(!Get<Control>(cover,"copy").Visible&&!Get<Control>(cover,"retry").Visible&&!Get<Control>(cover,"login").Visible,"fold hides secondary utility row");
+                Check(!Get<Control>(cover,"copy").Visible&&!Get<Control>(cover,"suno").Visible,"fold hides secondary utility row");
                 cover.Size=new Size(300,360);Flush();
                 Check(cover.Size==new Size(300,360)&&Get<Control>(cover,"visual").Height>=200,"collapsed cover supports a small usable window");
                 HeaderFits(Get<Control>(cover,"toolbar"),Get<Control>(cover,"top"),Get<Control>(cover,"theme"),Get<Control>(cover,"docking"));
@@ -76,7 +76,7 @@ static class WindowLayoutTests {
                 Get<Button>(cover,"fold").PerformClick();Flush();
                 Check(!cover.ControlsCollapsed&&cover.VolumePanel.Visible&&Get<Control>(cover,"play").Visible,"expanding restores all playback controls");
                 Check(cover.Width>=360&&cover.Height>=640,"expanded controls enforce sufficient window size");
-                HeaderFits(Get<Control>(cover,"toolbar"),Get<Control>(cover,"copy"),Get<Control>(cover,"retry"),Get<Control>(cover,"login"));
+                HeaderFits(Get<Control>(cover,"toolbar"),Get<Control>(cover,"copy"),Get<Control>(cover,"suno"));
                 HeaderFits(form,Get<Control>(form,"onTop"),Get<Control>(form,"theme"),Get<Control>(form,"minimize"),Get<Control>(form,"close"));
                 Check(Get<Control>(form,"onTop").Top<20,"main topmost switch is in the top row");
                 var top=Get<CheckBox>(form,"onTop");top.Checked=true;Check(form.TopMost,"relocated topmost switch still works");top.Checked=false;

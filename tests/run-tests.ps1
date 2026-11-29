@@ -1,9 +1,11 @@
-param([string]$OutputDirectory,[switch]$NativeOnly)
+param([string]$OutputDirectory,[switch]$NativeOnly,[switch]$WebViewSmoke)
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
+$nativeTests = @('SharedStartupTests', 'SampleLibraryTests', 'UiCheck', 'WindowsSmokeTests', 'DockedControlsTests', 'WindowLayoutTests', 'QueueUiTests', 'LyricsResponseTests', 'LyricsObservationTests', 'LyricsConsentTests', 'DiagnosticsStateTests', 'ObsOutputTests', 'SunoTabTests', 'CoverFadeTests')
 if (-not (Test-Path -LiteralPath $compiler)) { throw '.NET Framework compiler was not found.' }
-Get-Command node -ErrorAction Stop | Out-Null
+if ($WebViewSmoke) { $nativeTests = @('LyricsWebViewSmokeTest') }
+if (-not $NativeOnly -and -not $WebViewSmoke) { Get-Command node -ErrorAction Stop | Out-Null }
 if (-not $OutputDirectory) {
     $OutputDirectory = Join-Path ([IO.Path]::GetTempPath()) ('SunoMini-tests-' + [Guid]::NewGuid().ToString('N'))
 }
@@ -12,23 +14,30 @@ if ((Test-Path -LiteralPath $testRoot) -and (Get-ChildItem -LiteralPath $testRoo
     throw 'The output directory must be empty to keep the tests isolated.'
 }
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
-if (-not $NativeOnly) { foreach ($test in @('test-queue-off.cjs', 'test-modes.cjs', 'test-cover.cjs', 'cover-fallback-smoke.js', 'lyrics-recovery-tests.js', 'test-compatibility.cjs', 'native-auth-tests.cjs', 'playback-row-compatibility.cjs', 'api-route-auth.cjs')) {
+if (-not $NativeOnly -and -not $WebViewSmoke) { foreach ($test in @('test-queue-off.cjs', 'test-modes.cjs', 'test-cover.cjs', 'cover-fallback-smoke.js', 'passive-lyrics-tests.cjs', 'test-compatibility.cjs', 'playback-row-compatibility.cjs')) {
     & node (Join-Path $PSScriptRoot $test) $testRoot
     if ($LASTEXITCODE -ne 0) { throw ('JavaScript regression failed: ' + $test) }
 } }
-foreach ($file in @('Player.cs','Skin.cs','CoverWindow.cs','VolumeControls.cs','initial-library.json','build.ps1','app.manifest','SunoMini.ico','SunoMini.exe.config','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')) {
+foreach ($file in @('Player.cs','Skin.cs','CoverWindow.cs','VolumeControls.cs','OfficialLyricsReader.cs','initial-library.json','build.ps1','app.manifest','SunoMini.ico','SunoMini.exe.config','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination $testRoot
 }
-foreach ($test in @('SharedStartupTests', 'SampleLibraryTests', 'UiCheck', 'WindowsSmokeTests', 'DockedControlsTests', 'WindowLayoutTests', 'QueueUiTests', 'LyricsResponseTests', 'LyricsObservationTests', 'DiagnosticsStateTests', 'ObsOutputTests', 'SunoTabTests', 'CoverFadeTests')) {
+if ($WebViewSmoke) {
+    foreach ($file in @('media-bridge.js', 'player-bridge.js')) {
+        Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination $testRoot
+    }
+}
+foreach ($test in $nativeTests) {
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot ($test + '.cs')) -Destination $testRoot
     Copy-Item -LiteralPath (Join-Path $repoRoot 'SunoMini.exe.config') -Destination (Join-Path $testRoot ($test + '.exe.config'))
 }
 Push-Location -LiteralPath $testRoot
 try {
     & (Join-Path $testRoot 'build.ps1')
-    foreach ($test in @('SharedStartupTests', 'SampleLibraryTests', 'UiCheck', 'WindowsSmokeTests', 'DockedControlsTests', 'WindowLayoutTests', 'QueueUiTests', 'LyricsResponseTests', 'LyricsObservationTests', 'DiagnosticsStateTests', 'ObsOutputTests', 'SunoTabTests', 'CoverFadeTests')) {
+    foreach ($test in $nativeTests) {
         if ($test -eq 'CoverFadeTests') {
-            & $compiler /nologo /utf8output /target:exe /platform:x64 /main:CoverFadeTests "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:Microsoft.Web.WebView2.Core.dll /reference:Microsoft.Web.WebView2.WinForms.dll "$test.cs" Player.cs Skin.cs CoverWindow.cs VolumeControls.cs
+            & $compiler /nologo /utf8output /target:exe /platform:x64 /main:CoverFadeTests "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:Microsoft.Web.WebView2.Core.dll /reference:Microsoft.Web.WebView2.WinForms.dll "$test.cs" Player.cs Skin.cs CoverWindow.cs VolumeControls.cs OfficialLyricsReader.cs
+        } elseif ($WebViewSmoke) {
+            & $compiler /nologo /utf8output /target:exe /platform:x64 "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:Microsoft.Web.WebView2.Core.dll /reference:Microsoft.Web.WebView2.WinForms.dll /reference:SunoMini.exe "$test.cs"
         } else {
             & $compiler /nologo /utf8output /target:exe /platform:x64 "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:SunoMini.exe "$test.cs"
         }
@@ -36,7 +45,8 @@ try {
         $stdout = Join-Path $testRoot ($test + '.stdout.log')
         $stderr = Join-Path $testRoot ($test + '.stderr.log')
         $nativeCheck = Start-Process -FilePath (Join-Path $testRoot ($test + '.exe')) -ArgumentList 'ui-qa.json' -WorkingDirectory $testRoot -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-        if (-not $nativeCheck.WaitForExit(30000)) { throw ('Native control test timed out: ' + $test) }
+        $timeout = if ($WebViewSmoke) { 45000 } else { 30000 }
+        if (-not $nativeCheck.WaitForExit($timeout)) { throw ('Native control test timed out: ' + $test + '. See ' + $testRoot) }
         $nativeCheck.WaitForExit()
         if ($nativeCheck.ExitCode -ne 0) {
             Get-Content -LiteralPath $stdout, $stderr
@@ -44,7 +54,13 @@ try {
         }
         Write-Output ('PASS: ' + $test)
     }
-    $nativeResult = Get-Content -LiteralPath (Join-Path $testRoot 'ui-qa.json') -Raw | ConvertFrom-Json
-    if (-not $nativeResult.ok) { throw 'Native control test did not pass.' }
+    if (-not $WebViewSmoke) {
+        $nativeResult = Get-Content -LiteralPath (Join-Path $testRoot 'ui-qa.json') -Raw | ConvertFrom-Json
+        if (-not $nativeResult.ok) { throw 'Native control test did not pass.' }
+    }
 } finally { Pop-Location }
-Write-Output ('PASS: playback, cover recovery, lyrics recovery, volume presets, and docked/native controls. Results: ' + $testRoot)
+if ($WebViewSmoke) {
+    Write-Output ('PASS: offline WebView2 response to timed OBS lyrics and revocation. Results: ' + $testRoot)
+} else {
+    Write-Output ('PASS: playback, cover recovery, passive lyrics, volume presets, and docked/native controls. Results: ' + $testRoot)
+}

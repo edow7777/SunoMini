@@ -39,22 +39,22 @@ static class DockedControlsTests {
                 for(int cycle=0;cycle<3;cycle++) {
                     Dock(form);
                     Check(Get<bool>(form,"coverDocked")&&!cover.Visible,"cover content is embedded and separate window hidden");
-                    foreach(string name in new[]{"top","docking","login","previous","play","stop","next","shuffle","repeat"})
+                    foreach(string name in new[]{"top","docking","previous","play","stop","next","shuffle","repeat"})
                         Check(!Get<Control>(cover,name).Visible,"docked hides cover "+name);
                     Check(!cover.VolumePanel.Visible&&Get<Control>(form,"volumeControls").Visible,"one visible volume and preset panel");
-                    Check(Get<Control>(cover,"lyrics").Visible&&Get<Control>(cover,"retry").Visible&&Get<Control>(cover,"copy").Visible,"cover-specific lyrics and OBS actions remain");
+                    Check(Get<Control>(cover,"lyrics").Visible&&Get<Control>(cover,"copy").Visible&&Get<Control>(cover,"suno").Visible,"cover-specific lyrics toggle, official page and OBS action remain");
                     Check(Get<Control>(form,"stop").Visible&&!Get<Control>(form,"compact").Visible&&!Get<Control>(form,"showCover").Visible,"main stop replaces duplicate transport; inactive open/compact controls hidden");
                     Check(Get<Control>(cover,"transport").Height==44&&Get<Control>(cover,"toolbar").Height==44,"docked controls release vertical space");
                     mainTop.Checked=true;Check(form.TopMost&&!cover.TopMost,"single docked topmost toggle targets main window");
                     mainTop.Checked=false;Check(!form.TopMost,"single docked topmost toggle turns off");
                     form.ClientSize=form.MinimumSize;Application.DoEvents();
-                    Control retry=Get<Control>(cover,"retry"),copy=Get<Control>(cover,"copy");
-                    Check(!retry.Bounds.IntersectsWith(copy.Bounds)&&retry.Right<=retry.Parent.ClientSize.Width,"cover toolbar fits minimum docked width");
+                    Control copy=Get<Control>(cover,"copy"),suno=Get<Control>(cover,"suno");
+                    Check(!suno.Bounds.IntersectsWith(copy.Bounds)&&suno.Right<=suno.Parent.ClientSize.Width,"OBS and official page actions fit minimum docked width");
                     Check(ReferenceEquals(visual,Get<object>(cover,"visual")),"docking preserves the same WebView control");
                     Check(Get<SavedSettings>(form,"settings").volume==volume,"docking does not change volume");
                     Dock(form);
                     Check(cover.Visible&&coverTop.Visible&&cover.TopMost,"detaching restores cover topmost preference");
-                    Check(Get<Control>(cover,"play").Visible&&cover.VolumePanel.Visible&&Get<Control>(cover,"login").Visible&&Get<Control>(cover,"docking").Visible,"detaching restores full cover controls");
+                    Check(Get<Control>(cover,"play").Visible&&cover.VolumePanel.Visible&&Get<Control>(cover,"suno").Visible&&Get<Control>(cover,"docking").Visible,"detaching restores full cover controls");
                     Check(!Get<Control>(form,"stop").Visible&&Get<Control>(form,"compact").Visible&&Get<Control>(form,"showCover").Visible,"detaching restores main layout");
                 }
                 Get<Button>(form,"compact").PerformClick();Application.DoEvents();

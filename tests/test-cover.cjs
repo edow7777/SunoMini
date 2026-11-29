@@ -1,5 +1,5 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
-async function harness(){
+async function harness(hash=''){
   let now=0,watchdog,pollAgain,animation,replacements=0,loads=0,frameId=0,artDeadline;
   const elements={},events={};
   const fades=[];
@@ -15,7 +15,7 @@ async function harness(){
     cloneNode(){const result=video();result.dataset={...this.dataset};result.src=this.src;return result;},replaceWith(next){elements.motion=next;replacements++;},removeAttribute(name){delete this[name];}};}
   elements.motion=video();
   const state={connected:true,index:0,count:1,lyricsEnabled:true,track:{id:'test',title:'Track',artist:'Artist',playing:true,position:2,duration:100,media:{id:'test',video:'https://cdn1.suno.ai/cover.mp4',lines:[{text:'Lyric',start:0,end:10}],lyricsStatus:'ready'}}};
-  const context={window:{addEventListener:(name,f)=>events[name]=f},document:{hidden:false,getElementById:el,createElement:canvas,addEventListener:(name,f)=>events[name]=f},performance:{now:()=>now},URL,AbortSignal,Promise,
+  const context={window:{location:{hash},addEventListener:(name,f)=>events[name]=f},document:{hidden:false,getElementById:el,createElement:canvas,addEventListener:(name,f)=>events[name]=f},performance:{now:()=>now},URL,AbortSignal,Promise,
     getComputedStyle:element=>({opacity:element.style.opacity??'1'}),clearTimeout(){},
     setInterval:f=>{watchdog=f;},setTimeout:(f,delay)=>{if(delay===4000)artDeadline=f;else pollAgain=f;return f;},requestAnimationFrame:f=>{animation=f;},fetch:async()=>({ok:true,json:async()=>state})};
   vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/lyrics-timeline.js'),'utf8'),context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/cover.js'),'utf8'),context);
@@ -25,8 +25,35 @@ async function harness(){
     fades,artTimeout(){artDeadline();},imageLoaded(){elements.cover.naturalWidth=640;elements.cover.naturalHeight=640;elements.cover.currentSrc=elements.cover.src;elements.cover.onload();},
     resize(){events.resize();},async poll(){await pollAgain();await flush();},frame(){animation();}};
 }
-(async()=>{
+module.exports={harness};
+if(require.main===module)(async()=>{
   const checks=[];
+  for (const hash of ['', '#player']) {
+    const cover = await harness(hash);
+    const media = cover.state.track.media;
+    const lines = media.lines;
+    media.lines = [];
+    for (const status of ['waiting', 'auth', 'forbidden', 'rate-limited', 'error', 'unavailable']) {
+      media.lyricsStatus = status;
+      await cover.poll();
+      cover.frame();
+      assert.equal(cover.elements.current.textContent, '');
+      assert.equal(cover.elements.message.textContent.length > 0, hash === '#player', status);
+      if (hash === '#player' && status === 'waiting') {
+        assert.match(cover.elements.message.textContent, /公式の歌詞を開く/);
+      }
+      assert.equal(cover.elements.title.textContent, 'Track');
+      assert.equal(cover.video.src, media.video);
+    }
+    media.lyricsStatus = 'ready';
+    media.lines = lines;
+    await cover.poll();
+    cover.frame();
+    assert.equal(cover.elements.current.textContent, 'Lyric');
+    assert.equal(cover.elements.message.textContent, '');
+    checks.push(hash ? 'player cover shows waiting and error hints and then timed lyrics' :
+      'OBS cover keeps art and title during silent lyric wait and renders incoming timed lyrics');
+  }
   const moving=await harness();
   for(let t=500;t<=20000;t+=500){if(t===1000||t===6000)moving.resize();moving.tick(t,true,true);}assert.equal(moving.replacements,0);checks.push('normal frames and looping survive resize without reloading');
   const frozen=await harness();frozen.tick(500,true,true);frozen.resize();

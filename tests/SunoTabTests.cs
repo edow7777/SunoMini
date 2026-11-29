@@ -61,7 +61,8 @@ static class SunoTabTests {
                     Check(Get<Control>(form,"tracks").Bounds==originalTracks&&form.ClientSize==originalSize,"tab round trip restores exact player layout and size");
                     Check(web.Parent==parent&&web.Handle==handle,"return keeps playback browser attached and alive");
                 }
-                Call(form,"ShowSunoForLogin");Check(Get<bool>(form,"sunoTabSelected")&&site.Visible,"login action selects embedded SUNO page");
+                Check(typeof(CoverWindow).GetEvent("RetryLyricsRequested")==null&&typeof(PlayerForm).GetMethod("RetryLyrics",F)==null,"app exposes no manual lyrics fetch");
+                Call(form,"ShowSunoPage");Check(Get<bool>(form,"sunoTabSelected")&&site.Visible,"SUNO action selects the existing embedded SUNO page");
                 HeaderFits(form);form.ClientSize=form.MinimumSize;Flush();HeaderFits(form);Capture(form,"suno-tabs-minimum.png");
                 Check(site.Width==form.ClientSize.Width-48&&site.Height>=600,"minimum expanded SUNO page remains usable");
                 Tab(form,false);Get<Button>(form,"compact").PerformClick();Flush();Check(Get<bool>(form,"compactMode"),"compact mode remains selectable");
