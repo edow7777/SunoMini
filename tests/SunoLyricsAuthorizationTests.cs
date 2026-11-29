@@ -21,11 +21,12 @@ internal static class SunoLyricsAuthorizationTests
     {
         var service = new Service();
         var browserResult = new TaskCompletionSource<bool>();
-        var client = new SunoLyricsAuthorization(directory, service, uri =>
+        Action<Uri> browserAction = uri =>
         {
             var browser = Task.Run(() => BrowserAsync(uri, service));
             browser.ContinueWith(t => browserResult.TrySetResult(t.Status == TaskStatus.RanToCompletion && t.Result));
-        });
+        };
+        var client = new SunoLyricsAuthorization(directory, service, browserAction);
 
         using (var timeout = new CancellationTokenSource(TimeSpan.FromSeconds(20)))
         {
@@ -90,9 +91,11 @@ internal static class SunoLyricsAuthorizationTests
             Check(await client.ConnectAsync(timeout.Token) && client.LastConnectIssue == null, "An explicit narrowed grant works.");
             Check(await client.GetAccessTokenAsync(timeout.Token) == "test-narrow-access" && !File.Exists(path),
                 "Only narrowed access is kept in memory; neither refresh is persisted.");
-            Check(service.NarrowCalls == 1 && service.InitialVisualRevokeCalls == 1 && service.RotatedVisualRevokeCalls == 1,
-                "Successful downscoping made one request and awaited broader refresh cleanup.");
+            Check(service.NarrowCalls == 1 && service.InitialVisualRevokeCalls == 0 && service.RotatedVisualRevokeCalls == 0,
+                "Successful narrowing does not revoke the grant before use.");
             client.Disconnect();
+            await WaitUntilAsync(() => service.InitialVisualRevokeCalls == 1 && service.RotatedVisualRevokeCalls == 1,
+                "Disconnect purges deferred refresh credentials.");
 
             foreach (string failure in new[] { "still-wide", "scope-omitted" })
             {
@@ -104,14 +107,115 @@ internal static class SunoLyricsAuthorizationTests
                 Check(service.NarrowCalls == before + 1 && service.InitialVisualRevokeCalls == before + 1 &&
                     service.RotatedVisualRevokeCalls == before + 1, "Both rejected refresh generations are cleaned up before return.");
             }
+
+            service.NarrowOutcome = "still-wide";
+            Check(await client.ConnectAsync(timeout.Token, true) && client.AllowsProviderVisuals && File.Exists(path),
+                "Explicit consent accepts and stores exactly the five-scope grant.");
+            Check(await client.GetAccessTokenAsync(timeout.Token) == "test-narrow-access", "Use the latest accepted access token.");
+            var visualsReloaded = new SunoLyricsAuthorization(directory, service, _ => { throw new InvalidOperationException("Unexpected browser."); });
+            Check(visualsReloaded.IsConnected && visualsReloaded.AllowsProviderVisuals, "DPAPI reload preserves actual optional-scope consent.");
+            service.NarrowOutcome = "routine-narrow";
+            Check(await visualsReloaded.GetAccessTokenAsync(timeout.Token) == "test-narrow-access" &&
+                !visualsReloaded.AllowsProviderVisuals && !File.Exists(path), "Explicit narrowing drops the stored visual grant.");
+            client.Disconnect();
+            Check(!client.AllowsProviderVisuals, "Disconnect clears optional consent.");
+
+            service.NarrowOutcome = "unexpected-extra";
+            Check(!await client.ConnectAsync(timeout.Token, true) && !client.AllowsProviderVisuals && !File.Exists(path),
+                "Visuals approval never permits credits or any extra scope.");
+
+            service.NarrowOutcome = "still-wide-without-refresh";
+            Check(await client.ConnectAsync(timeout.Token, true) && client.AllowsProviderVisuals && File.Exists(path),
+                "Latest exact optional response can reuse the still-valid approved refresh if no replacement was returned.");
+            visualsReloaded = new SunoLyricsAuthorization(directory, service, _ => { throw new InvalidOperationException("Unexpected browser."); });
+            service.NarrowOutcome = "routine-prior";
+            Check(await visualsReloaded.GetAccessTokenAsync(timeout.Token) == "test-narrow-access" && visualsReloaded.AllowsProviderVisuals,
+                "Reload uses the approved predecessor where refresh was omitted.");
+            service.NarrowOutcome = "routine-broad";
+            visualsReloaded.ClearInvalidAccessToken();
+            Check(await visualsReloaded.GetAccessTokenAsync(timeout.Token) == null &&
+                !visualsReloaded.AllowsProviderVisuals && !File.Exists(path), "Routine refresh refuses optional scopes plus an unapproved extra.");
+
+            service.NarrowOutcome = null;
+            service.MigrationMode = "denied";
+            WriteLegacyGrant(path, true);
+            var legacy = new SunoLyricsAuthorization(directory, service, browserAction);
+            int previousRefreshCalls = service.RefreshCalls;
+            Check(legacy.HasStoredGrant && !legacy.IsConnected && !legacy.AllowsProviderVisuals &&
+                await legacy.GetAccessTokenAsync(timeout.Token) == null && service.RefreshCalls == previousRefreshCalls,
+                "Old grants do not passively refresh or claim to be ready without profile permission.");
+            Check(await legacy.ConnectAsync(timeout.Token) && legacy.IsConnected && service.LegacyRevokeCalls == 1,
+                "A fresh explicit connection retires the old authorization and acquires the current grant.");
+            legacy.Disconnect();
+            service.OmitProfile = true;
+            Check(!await legacy.ConnectAsync(timeout.Token) && !legacy.IsConnected && !File.Exists(path),
+                "Explicit token scope without required profile permission is rejected.");
+
+            int registrations = service.RegistrationCalls;
+            int cleanupCalls = service.LegacyRevokeCalls;
+            int migrationCalls = service.MigrationCalls;
+            WriteLegacyGrant(path, null);
+            string protectedBefore = Convert.ToBase64String(File.ReadAllBytes(path));
+            service.MigrationMode = "transient";
+            legacy = new SunoLyricsAuthorization(directory, service, browserAction);
+            Check(!await legacy.ConnectAsync(timeout.Token, true) && legacy.LastConnectIssue == "migration_transient" &&
+                legacy.HasStoredGrant && !legacy.IsConnected && service.RegistrationCalls == registrations &&
+                service.MigrationCalls == migrationCalls + 1 && service.LegacyRevokeCalls == cleanupCalls &&
+                Convert.ToBase64String(File.ReadAllBytes(path)) == protectedBefore,
+                "A transient scope verification preserves the exact stored record without starting browser sign-in.");
+
+            service.MigrationMode = "visuals";
+            Check(await legacy.ConnectAsync(timeout.Token, true) && legacy.AllowsProviderVisuals &&
+                await legacy.GetAccessTokenAsync(timeout.Token) == "test-migrated-access" && !File.Exists(path) &&
+                service.RegistrationCalls == registrations && service.MigrationCalls == migrationCalls + 2 &&
+                service.LegacyRevokeCalls == cleanupCalls && service.LegacySuccessorRevokeCalls == 0,
+                "Current explicit visuals consent accepts a verified access-only grant without revoking during first use.");
+            legacy.Disconnect();
+            await WaitUntilAsync(() => service.LegacyRevokeCalls == cleanupCalls + 1 && service.LegacySuccessorRevokeCalls == 1,
+                "Disconnect purges cleanup-only migration refresh credentials.");
+
+            WriteLegacyGrant(path, true);
+            legacy = new SunoLyricsAuthorization(directory, service, browserAction);
+            Check(await legacy.ConnectAsync(timeout.Token, true) && legacy.AllowsProviderVisuals && File.Exists(path) &&
+                service.RegistrationCalls == registrations && service.MigrationCalls == migrationCalls + 3,
+                "Previously recorded visuals consent plus current consent can persist a verified current grant.");
+            var migratedReload = new SunoLyricsAuthorization(directory, service, browserAction);
+            Check(migratedReload.IsConnected && migratedReload.AllowsProviderVisuals, "The upgraded base scope marker is persisted.");
+            legacy.Disconnect();
+
+            WriteLegacyGrant(path, null);
+            service.MigrationMode = "narrow";
+            legacy = new SunoLyricsAuthorization(directory, service, browserAction);
+            Check(await legacy.ConnectAsync(timeout.Token) && !legacy.AllowsProviderVisuals && !File.Exists(path) &&
+                service.RegistrationCalls == registrations && service.MigrationCalls == migrationCalls + 4,
+                "An explicitly verified narrow token is available in memory without historical consent metadata.");
+            legacy.Disconnect();
         }
+    }
+
+    private static void WriteLegacyGrant(string path, bool? previousVisuals)
+    {
+        var fields = new Dictionary<string, object>
+        {
+            { "client_id", "test-client" }, { "refresh_token", "test-legacy-refresh" }
+        };
+        if (previousVisuals.HasValue) fields["allow_provider_visuals"] = previousVisuals.Value;
+        byte[] bytes = Encoding.UTF8.GetBytes(new JavaScriptSerializer().Serialize(fields));
+        File.WriteAllBytes(path, ProtectedData.Protect(bytes, Encoding.UTF8.GetBytes("SunoMini official lyrics OAuth 1"),
+            DataProtectionScope.CurrentUser));
+    }
+
+    private static async Task WaitUntilAsync(Func<bool> condition, string failure)
+    {
+        for (int i = 0; i < 100 && !condition(); i++) await Task.Delay(20);
+        Check(condition(), failure);
     }
 
     private static async Task<bool> BrowserAsync(Uri uri, Service service)
     {
         var authorize = Fields(uri.Query.TrimStart('?'));
         Check(uri.Host == "studio-api-prod.suno.com" && uri.AbsolutePath.EndsWith("/authorize/"), "Provider browser host.");
-        Check(authorize["scope"] == "api:v0 library:read offline_access" && authorize["resource"] == "https://api.suno.com/mcp" &&
+        Check(authorize["scope"] == "api:v0 library:read profile:read offline_access" && authorize["resource"] == "https://api.suno.com/mcp" &&
             authorize["response_type"] == "code" && authorize["code_challenge_method"] == "S256", "Authorized operations and PKCE.");
         service.Challenge = authorize["code_challenge"];
         string redirect = authorize["redirect_uri"];
@@ -159,6 +263,11 @@ internal static class SunoLyricsAuthorizationTests
         internal bool FailRefresh;
         internal bool BroadGrant;
         internal bool Revoked;
+        internal int LegacyRevokeCalls;
+        internal int LegacySuccessorRevokeCalls;
+        internal int MigrationCalls;
+        internal string MigrationMode;
+        internal bool OmitProfile;
         internal string NarrowOutcome;
         internal int NarrowCalls;
         internal int InitialVisualRevokeCalls;
@@ -181,16 +290,20 @@ internal static class SunoLyricsAuthorizationTests
                 RegistrationCalls++;
                 var data = new JavaScriptSerializer().Deserialize<Dictionary<string, object>>(body);
                 Check((string)data["token_endpoint_auth_method"] == "none" && (string)data["application_type"] == "native" &&
-                    (string)data["scope"] == "api:v0 library:read offline_access", "Client has no secret or write scope.");
+                    (string)data["scope"] == "api:v0 library:read profile:read offline_access", "Client has no secret or write scope.");
                 RegisteredRedirect = (string)((System.Collections.ArrayList)data["redirect_uris"])[0];
-                return Reply("{\"client_id\":\"test-client\",\"token_endpoint_auth_method\":\"none\",\"scope\":\"api:v0 library:read offline_access library:write credits:spend download profile:read\"}");
+                return Reply("{\"client_id\":\"test-client\",\"token_endpoint_auth_method\":\"none\",\"scope\":\"api:v0 library:read profile:read offline_access library:write credits:spend download profile:read\"}");
             }
 
             var fields = Fields(body);
             Check(fields["client_id"] == "test-client" && !fields.ContainsKey("client_secret"), "Public token endpoint request.");
             if (uri.AbsolutePath.EndsWith("/revoke_token/"))
             {
-                if (fields["token"] == "test-broad")
+                if (fields["token"] == "test-legacy-refresh")
+                    Interlocked.Increment(ref LegacyRevokeCalls);
+                else if (fields["token"] == "test-legacy-successor")
+                    Interlocked.Increment(ref LegacySuccessorRevokeCalls);
+                else if (fields["token"] == "test-broad")
                     RejectedAccessRevocation.TrySetResult(fields["token_type_hint"] == "access_token");
                 else if (fields["token"] == "test-broad-refresh")
                     RejectedRefreshRevocation.TrySetResult(fields["token_type_hint"] == "refresh_token");
@@ -217,14 +330,33 @@ internal static class SunoLyricsAuthorizationTests
             Check(uri.AbsolutePath.EndsWith("/token/") && fields["resource"] == "https://api.suno.com/mcp", "Token resource binding.");
             if (fields["grant_type"] == "refresh_token")
             {
+                if (fields["refresh_token"] == "test-legacy-refresh")
+                {
+                    Check(fields["scope"] == "api:v0 library:read profile:read offline_access", "Migration asks for current read scopes only.");
+                    MigrationCalls++;
+                    if (MigrationMode == "transient") throw new HttpRequestException("Mock network failure.");
+                    if (MigrationMode == "denied")
+                        return new HttpResponseMessage(HttpStatusCode.BadRequest) { Content = new StringContent("{\"error\":\"invalid_grant\"}") };
+                    string scope = "api:v0 library:read profile:read offline_access" + (MigrationMode == "visuals" ? " visuals" : "");
+                    return Reply("{\"access_token\":\"test-migrated-access\",\"refresh_token\":\"test-legacy-successor\",\"scope\":\"" +
+                        scope + "\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+                }
                 if (NarrowOutcome != null)
                 {
-                    Check(fields["refresh_token"] == "test-visual-original" && fields["scope"] == "api:v0 library:read offline_access",
-                        "Exceptional refresh returns only the newly issued credential to the issuer and requests approved scopes.");
+                    string expectedRefresh = NarrowOutcome == "routine-narrow" || NarrowOutcome == "routine-broad" ?
+                        "test-visual-rotated" : "test-visual-original";
+                    Check(fields["refresh_token"] == expectedRefresh && fields["scope"] == "api:v0 library:read profile:read offline_access",
+                        "Narrow refresh sends the matching credential only to the issuer and requests approved scopes.");
                     NarrowCalls++;
-                    string scope = NarrowOutcome == "narrow" ? "\"scope\":\"api:v0 library:read offline_access\"," :
-                        NarrowOutcome == "still-wide" ? "\"scope\":\"api:v0 library:read offline_access visuals\"," : "";
-                    return Reply("{\"access_token\":\"test-narrow-access\",\"refresh_token\":\"test-visual-rotated\"," + scope +
+                    string scope = "";
+                    if (NarrowOutcome == "narrow" || NarrowOutcome == "routine-narrow")
+                        scope = "\"scope\":\"api:v0 library:read profile:read offline_access\",";
+                    else if (NarrowOutcome == "unexpected-extra" || NarrowOutcome == "routine-broad")
+                        scope = "\"scope\":\"api:v0 library:read profile:read offline_access visuals credits:spend\",";
+                    else if (NarrowOutcome != "scope-omitted")
+                        scope = "\"scope\":\"api:v0 library:read profile:read offline_access visuals\",";
+                    string refresh = NarrowOutcome == "still-wide-without-refresh" ? "" : "\"refresh_token\":\"test-visual-rotated\",";
+                    return Reply("{\"access_token\":\"test-narrow-access\"," + refresh + scope +
                         "\"token_type\":\"Bearer\",\"expires_in\":3600}");
                 }
                 if (FailRefresh) throw new HttpRequestException("Mock network failure.");
@@ -249,15 +381,16 @@ internal static class SunoLyricsAuthorizationTests
                 await blocker.Task;
             }
             if (NarrowOutcome != null)
-                return Reply("{\"access_token\":\"test-visual-access\",\"refresh_token\":\"test-visual-original\",\"scope\":\"api:v0 library:read offline_access visuals\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+                return Reply("{\"access_token\":\"test-visual-access\",\"refresh_token\":\"test-visual-original\",\"scope\":\"api:v0 library:read profile:read offline_access visuals\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
             if (BroadGrant) return Broad(false);
-            return Reply("{\"access_token\":\"test-access\",\"refresh_token\":\"test-refresh\",\"scope\":\"api:v0 library:read offline_access\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+            if (OmitProfile) return Reply("{\"access_token\":\"test-no-profile\",\"scope\":\"api:v0 library:read offline_access\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+            return Reply("{\"access_token\":\"test-access\",\"refresh_token\":\"test-refresh\",\"scope\":\"api:v0 library:read profile:read offline_access\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
         }
 
         private static HttpResponseMessage Broad(bool withRefresh)
         {
             string refresh = withRefresh ? "\"refresh_token\":\"test-broad-refresh\"," : "";
-            return Reply("{\"access_token\":\"test-broad\"," + refresh + "\"scope\":\"api:v0 library:read library:write credits:spend\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
+            return Reply("{\"access_token\":\"test-broad\"," + refresh + "\"scope\":\"api:v0 library:read profile:read library:write credits:spend\",\"token_type\":\"Bearer\",\"expires_in\":3600}");
         }
 
         private static HttpResponseMessage Reply(string body)

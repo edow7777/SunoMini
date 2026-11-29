@@ -42,6 +42,9 @@ WebView2 が実際に受け取ったテスト用の同期歌詞を OBS 向けの
 | `player-bridge.js` | 再生順や曲送り |
 | `media-bridge.js` | カバー画像・動画の取得と、内蔵画面が受信した同期歌詞の整理 |
 | `OfficialLyricsReader.cs` | 同意後に再生中の曲の公式ページを開く無音の WebView2 |
+| `SunoLyricsAuthorization.cs` | Suno のブラウザー認可、接続の維持、権限変更と接続解除 |
+| `OfficialMcpLyricsClient.cs` | 公式 MCP が公開する歌詞取得ツールの確認と呼び出し |
+| `ConnectedLyricsReader.cs` | 再生中の曲への取得要求、準備中の再試行、曲替わりと同意取り消し時の中断 |
 | `initial-library.json` | 初回起動時の公開サンプル |
 | `web/` | OBS 表示と歌詞カバー |
 | `tests/` | 回帰テスト |

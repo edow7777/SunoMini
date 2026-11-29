@@ -231,6 +231,7 @@
           'mcp-processing': 'Sunoで同期歌詞を準備しています',
           'mcp-transient': 'Sunoに接続できません。しばらくしてから自動で再試行します',
           'mcp-unauthorized': '本体の「歌詞設定」からSunoに再接続してください',
+          'mcp-insufficient-scope': 'Sunoが歌詞取得に必要な権限を求めています。本体の「歌詞設定」から再接続してください',
           'mcp-error': 'Sunoからこの曲の同期歌詞を取得できませんでした',
           'mcp-unavailable': 'Sunoにこの曲の同期歌詞はありません'
         }[status] || '同期歌詞の取得状態を確認してください') : '';

@@ -1248,28 +1248,30 @@ public class PlayerForm : Form {
             dialog.StartPosition=FormStartPosition.CenterParent;
             dialog.FormBorderStyle=FormBorderStyle.FixedDialog;
             dialog.MinimizeBox=dialog.MaximizeBox=dialog.ShowInTaskbar=false;
-            dialog.ClientSize=new Size(510,310);
+            dialog.ClientSize=new Size(510,365);
             dialog.BackColor=background;dialog.ForeColor=ForeColor;
             var details=new Label {
-                Text="再生中の曲に合わせて、歌詞をカバーとOBSに表示します。PCに用意した同期歌詞と、内蔵のSuno公式画面で読み込んだ同期歌詞を使います。\r\n\r\n「Sunoに接続して許可」を選ぶと、ブラウザーで自分のライブラリの読み取りを許可できます。歌詞表示がオンの間、時刻のない曲はSunoから取得します。",
+                Text="再生中の曲に合わせて、歌詞をカバーとOBSに表示します。PCに用意した同期歌詞と、内蔵のSuno公式画面で読み込んだ同期歌詞を使います。\r\n\r\n「Sunoに接続して許可」では、Suno APIの利用、ライブラリとプロフィールの読み取り、接続の維持を求めます。歌詞表示がオンの間、時刻のない曲を問い合わせます。",
                 Bounds=new Rectangle(20,18,470,142)
             };
             var state=new Label {
-                Text=lyricsAuthorization.IsConnected?"ライブラリに接続済み。「許可しない」で接続を解除します。":settings.officialLyricsConsent==true?"現在は、ライブラリに接続せずに歌詞を表示しています。":"あとから本体の「歌詞設定」で変更できます。",
+                Text=lyricsAuthorization.IsConnected?(lyricsAuthorization.AllowsProviderVisuals?"ライブラリに接続済み（追加権限 visuals を許可）。":"ライブラリに接続済み。"):settings.officialLyricsConsent==true?"現在は、ライブラリに接続せずに歌詞を表示しています。":"あとから本体の「歌詞設定」で変更できます。",
                 Bounds=new Rectangle(20,166,470,42),ForeColor=muted
             };
-            var connect=new Button{Text=lyricsAuthorization.IsConnected?"Sunoに再接続":"Sunoに接続して許可",DialogResult=DialogResult.OK,Bounds=new Rectangle(266,206,224,36)};
-            var allow=new Button{Text="接続せずに歌詞を許可",DialogResult=DialogResult.Yes,Bounds=new Rectangle(20,206,238,36)};
-            var deny=new Button{Text="許可しない",DialogResult=DialogResult.No,Bounds=new Rectangle(366,258,124,32)};
-            var later=new Button{Text=settings.officialLyricsConsent==null?"あとで":"閉じる",DialogResult=DialogResult.Cancel,Bounds=new Rectangle(20,258,104,32)};
-            dialog.Controls.AddRange(new Control[]{details,state,later,allow,deny,connect});
+            var visuals=new CheckBox{Text="Sunoが追加権限「visuals」を外せない場合も接続を許可する",Bounds=new Rectangle(20,199,470,30)};
+            var scopeNote=new Label{Text="この権限の範囲は未確認です。SunoMiniが使う機能は歌詞取得のみです。",Bounds=new Rectangle(40,231,448,36),ForeColor=muted};
+            var connect=new Button{Text=lyricsAuthorization.IsConnected?"Sunoに再接続":"Sunoに接続して許可",DialogResult=DialogResult.OK,Bounds=new Rectangle(266,270,224,36)};
+            var allow=new Button{Text="接続せずに歌詞を許可",DialogResult=DialogResult.Yes,Bounds=new Rectangle(20,270,238,36)};
+            var deny=new Button{Text="許可しない",DialogResult=DialogResult.No,Bounds=new Rectangle(366,319,124,32)};
+            var later=new Button{Text=settings.officialLyricsConsent==null?"あとで":"閉じる",DialogResult=DialogResult.Cancel,Bounds=new Rectangle(20,319,104,32)};
+            dialog.Controls.AddRange(new Control[]{details,state,visuals,scopeNote,later,allow,deny,connect});
             dialog.CancelButton=later;dialog.ActiveControl=later;
             DialogResult decision=dialog.ShowDialog(this);
             if(decision==DialogResult.OK) {
                 await ApplyLyricsConsent(true);
                 try {
                     if(lyricsAuthorization.IsConnected) {connectedLyrics.Clear();lyricsAuthorization.Disconnect();}
-                    bool granted=await lyricsAuthorization.ConnectAsync(windowLifetime.Token);
+                    bool granted=await lyricsAuthorization.ConnectAsync(windowLifetime.Token,visuals.Checked);
                     if(closing)return;
                     if(granted)connectedLyrics.Clear();
                     else {
@@ -1282,7 +1284,7 @@ public class PlayerForm : Form {
                 } catch(OperationCanceledException) {}
                   catch(Exception) {if(!closing)MessageBox.Show(this,"Sunoに接続できませんでした。通信を確認し、「歌詞設定」からやり直してください。","同期歌詞の設定");}
             } else if(decision==DialogResult.Yes||decision==DialogResult.No) {
-                if(lyricsAuthorization.IsConnected) {connectedLyrics.Clear();lyricsAuthorization.Disconnect();}
+                connectedLyrics.Clear();lyricsAuthorization.Disconnect();
                 await ApplyLyricsConsent(decision==DialogResult.Yes);
             }
         }

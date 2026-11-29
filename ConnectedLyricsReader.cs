@@ -52,7 +52,7 @@ internal sealed class ConnectedLyricsReader {
                 }
                 if(order.Count>=64)finished.Remove(order.Dequeue());
                 order.Enqueue(id);finished[id]=lines;
-            } else if(Status=="unauthorized"||Status=="error")retryAt=long.MaxValue;
+            } else if(Status=="unauthorized"||Status=="insufficient-scope"||Status=="error")retryAt=long.MaxValue;
             else ScheduleRetry();
         } catch(OperationCanceledException) {
             if(owner==request)ScheduleRetry();

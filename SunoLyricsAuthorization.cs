@@ -16,7 +16,7 @@ internal sealed class SunoLyricsAuthorization
 {
     private const string Issuer = "https://studio-api-prod.suno.com/api/v2/external/oauth";
     private const string Resource = "https://api.suno.com/mcp";
-    private const string Scope = "api:v0 library:read offline_access";
+    private const string Scope = "api:v0 library:read profile:read offline_access";
     private const string CallbackPath = "/suno-mini/oauth/callback";
     private const int MaxResponseBytes = 64 * 1024;
     private static readonly byte[] Entropy = Encoding.UTF8.GetBytes("SunoMini official lyrics OAuth 1");
@@ -35,6 +35,10 @@ internal sealed class SunoLyricsAuthorization
         internal string AccessToken;
         internal string RefreshToken;
         internal DateTimeOffset Expires;
+        internal bool AllowProviderVisuals;
+        internal bool CurrentBaseScope;
+        internal Grant CleanupPrevious;
+        internal Grant CleanupDerived;
     }
 
     internal SunoLyricsAuthorization(string dataDirectory)
@@ -52,7 +56,7 @@ internal sealed class SunoLyricsAuthorization
 
     internal bool IsConnected
     {
-        get { lock (guard) return grant != null && (grant.Expires > DateTimeOffset.UtcNow || grant.RefreshToken != null); }
+        get { lock (guard) return grant != null && grant.CurrentBaseScope && (grant.Expires > DateTimeOffset.UtcNow || grant.RefreshToken != null); }
     }
 
     internal string LastConnectIssue
@@ -60,11 +64,26 @@ internal sealed class SunoLyricsAuthorization
         get { lock (guard) return lastConnectIssue; }
     }
 
-    internal async Task<bool> ConnectAsync(CancellationToken cancellation)
+    internal bool HasStoredGrant
+    {
+        get { lock (guard) return grant != null; }
+    }
+
+    internal bool AllowsProviderVisuals
+    {
+        get { lock (guard) return grant != null && grant.CurrentBaseScope && grant.AllowProviderVisuals; }
+    }
+
+    internal Task<bool> ConnectAsync(CancellationToken cancellation)
+    {
+        return ConnectAsync(cancellation, false);
+    }
+
+    internal async Task<bool> ConnectAsync(CancellationToken cancellation, bool allowProviderVisuals)
     {
         using (var lifetime = BeginOperation(cancellation))
         {
-            lifetime.CancelAfter(TimeSpan.FromMinutes(3));
+            lifetime.CancelAfter(TimeSpan.FromMinutes(10));
             var token = lifetime.Token;
             bool entered = false;
             var listener = new TcpListener(IPAddress.Loopback, 0);
@@ -74,6 +93,11 @@ internal sealed class SunoLyricsAuthorization
                 entered = true;
                 lock (guard) lastConnectIssue = null;
                 if (IsConnected) return true;
+                await ExpireAccessOnlyGrantAsync().ConfigureAwait(false);
+                var migration = await MigrateStoredGrantAsync(allowProviderVisuals, token).ConfigureAwait(false);
+                if (migration != StoredGrantMigration.Unavailable)
+                    return migration == StoredGrantMigration.Connected;
+                token.ThrowIfCancellationRequested();
                 listener.Start(4);
                 var redirect = new Uri("http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + CallbackPath);
                 var registration = new Dictionary<string, object>
@@ -113,7 +137,7 @@ internal sealed class SunoLyricsAuthorization
                     { "code", code }, { "redirect_uri", redirect.AbsoluteUri },
                     { "code_verifier", verifier }, { "resource", Resource }
                 }), token).ConfigureAwait(false);
-                var next = await ResolveConnectGrantAsync(exchange, clientId, token).ConfigureAwait(false);
+                var next = await ResolveConnectGrantAsync(exchange, clientId, allowProviderVisuals, token).ConfigureAwait(false);
                 return next != null && PublishGrant(next, token);
             }
             catch (Exception error) { if (!IsConnectionError(error)) throw; return false; }
@@ -139,7 +163,7 @@ internal sealed class SunoLyricsAuthorization
                 lock (guard)
                 {
                     current = grant;
-                    if (current == null) return null;
+                    if (current == null || !current.CurrentBaseScope) return null;
                     var refreshLeadSeconds = current.RefreshToken != null ? 30 : 0;
                     if (current.AccessToken != null && current.Expires > DateTimeOffset.UtcNow.AddSeconds(refreshLeadSeconds))
                     {
@@ -147,16 +171,27 @@ internal sealed class SunoLyricsAuthorization
                         return current.AccessToken;
                     }
                 }
-                if (current.RefreshToken == null) return null;
+                if (current.RefreshToken == null)
+                {
+                    await ExpireAccessOnlyGrantAsync().ConfigureAwait(false);
+                    return null;
+                }
 
-                var response = await PostAsync("/token/", new FormUrlEncodedContent(new Dictionary<string, string>
+                var fields = new Dictionary<string, string>
                 {
                     { "grant_type", "refresh_token" }, { "client_id", current.ClientId },
                     { "refresh_token", current.RefreshToken }, { "resource", Resource }
-                }), token).ConfigureAwait(false);
-                bool rejectedScope = !HasAcceptableScope(response);
-                var next = ParseGrant(response, current.ClientId, current.RefreshToken);
-                if (next != null && PublishGrant(next, token)) return next.AccessToken;
+                };
+                if (current.AllowProviderVisuals) fields.Add("scope", Scope);
+                var response = await PostAsync("/token/", new FormUrlEncodedContent(fields), token).ConfigureAwait(false);
+                bool rejectedScope = !HasAcceptableScope(response, current.AllowProviderVisuals);
+                var next = ParseGrant(response, current.ClientId, current.RefreshToken, current.AllowProviderVisuals);
+                if (next != null)
+                {
+                    if (current.AllowProviderVisuals && !next.AllowProviderVisuals)
+                        KeepVerifiedAccessOnly(next, current, Credentials(response, current.ClientId));
+                    if (PublishGrant(next, token)) return next.AccessToken;
+                }
                 string error = Value(response, "error");
                 if (error == "invalid_grant" || error == "invalid_client" || rejectedScope)
                 {
@@ -169,7 +204,7 @@ internal sealed class SunoLyricsAuthorization
                         }
                     }
                 }
-                if (rejectedScope) await RevokeRejectedGrantsAsync(current, Credentials(response, current.ClientId)).ConfigureAwait(false);
+                if (rejectedScope) await RevokeGrantsAsync(current, Credentials(response, current.ClientId)).ConfigureAwait(false);
                 return null;
             }
             catch (Exception error) { if (!IsConnectionError(error)) throw; return null; }
@@ -184,12 +219,18 @@ internal sealed class SunoLyricsAuthorization
 
     internal void ClearInvalidAccessToken(string rejectedToken)
     {
+        Grant accessOnly = null;
         lock (guard)
         {
             if (grant == null || (rejectedToken != null && grant.AccessToken != rejectedToken)) return;
-            grant.AccessToken = null;
-            if (grant.RefreshToken == null) grant = null;
+            if (grant.RefreshToken == null)
+            {
+                accessOnly = grant;
+                grant = null;
+            }
+            else grant.AccessToken = null;
         }
+        if (accessOnly != null) Task.Run(() => RevokeGrantsAsync(accessOnly, accessOnly.CleanupPrevious, accessOnly.CleanupDerived));
     }
 
     internal void Disconnect()
@@ -205,7 +246,7 @@ internal sealed class SunoLyricsAuthorization
             grant = null;
             DeleteGrant();
         }
-        if (disconnected != null) Task.Run(() => RevokeAsync(disconnected, CancellationToken.None));
+        if (disconnected != null) Task.Run(() => RevokeGrantsAsync(disconnected, disconnected.CleanupPrevious, disconnected.CleanupDerived));
     }
 
     private async Task RevokeAsync(Grant disconnected, CancellationToken cancellation)
@@ -223,14 +264,16 @@ internal sealed class SunoLyricsAuthorization
         catch (Exception error) { if (!IsConnectionError(error)) throw; }
     }
 
-    private async Task<Grant> ResolveConnectGrantAsync(Dictionary<string, object> response, string clientId, CancellationToken token)
+    private async Task<Grant> ResolveConnectGrantAsync(Dictionary<string, object> response, string clientId, bool allowProviderVisuals, CancellationToken token)
     {
-        if (HasAcceptableScope(response)) return ParseGrant(response, clientId, null);
+        if (HasAcceptableScope(response, false)) return ParseGrant(response, clientId, null, allowProviderVisuals);
 
         var previous = Credentials(response, clientId);
         Dictionary<string, object> narrowed = null;
         var scope = ReadScopes(response);
-        if (previous.RefreshToken != null && Array.TrueForAll(Scope.Split(' '), item => Array.IndexOf(scope, item) >= 0))
+        bool attemptedNarrowing = previous.RefreshToken != null &&
+            Array.TrueForAll(Scope.Split(' '), item => Array.IndexOf(scope, item) >= 0);
+        if (attemptedNarrowing)
         {
             try
             {
@@ -245,24 +288,67 @@ internal sealed class SunoLyricsAuthorization
         }
 
         Grant next = null;
-        if (narrowed != null && narrowed.ContainsKey("scope") && HasAcceptableScope(narrowed) &&
+        if (narrowed != null && narrowed.ContainsKey("scope") && HasAcceptableScope(narrowed, false) &&
             Array.IndexOf(ReadScopes(narrowed), "api:v0") >= 0)
-            next = ParseGrant(narrowed, clientId, null);
+            next = ParseGrant(narrowed, clientId, null, allowProviderVisuals);
 
         var latest = Credentials(narrowed, clientId);
+        if (next == null && allowProviderVisuals && !token.IsCancellationRequested)
+        {
+            if (HasExactVisualsScope(narrowed))
+            {
+                // Explicitly permitted scope on the newest token response. Never substitute an older rotated credential.
+                bool previousWasAllowed = HasExactVisualsScope(response);
+                var accepted = ParseGrant(narrowed, clientId, previousWasAllowed ? previous.RefreshToken : null, true);
+                if (accepted != null)
+                {
+                    if (!previousWasAllowed)
+                        await RevokeGrantsAsync(previous, Credentials(null, clientId)).ConfigureAwait(false);
+                    return accepted;
+                }
+            }
+            else
+            {
+                string denial = Value(narrowed, "error");
+                bool noReplacement = !attemptedNarrowing || denial == "invalid_scope" || denial == "unsupported_grant_type";
+                if (noReplacement && HasExactVisualsScope(response))
+                {
+                    var accepted = ParseGrant(response, clientId, null, true);
+                    if (accepted != null) return accepted;
+                }
+            }
+        }
         if (next != null)
         {
-            // A refreshed access token can be narrower than the refresh grant that produced it.
-            next.RefreshToken = null;
-            latest.AccessToken = null;
+            KeepVerifiedAccessOnly(next, previous, latest);
+            return next;
         }
-        await RevokeRejectedGrantsAsync(previous, latest).ConfigureAwait(false);
-        if (next == null)
+        await RevokeGrantsAsync(previous, latest).ConfigureAwait(false);
+        string issue = HasExactVisualsScope(response) ? "unexpected_scope_visuals" : "unexpected_scope";
+        lock (guard) { if (!token.IsCancellationRequested) lastConnectIssue = issue; }
+        return null;
+    }
+
+    private static void KeepVerifiedAccessOnly(Grant next, Grant previous, Grant latest)
+    {
+        // Keep broader refresh credentials only for eventual cleanup. Revoking them now may also
+        // invalidate the scope-confirmed access token before it can be used.
+        next.RefreshToken = null;
+        latest.AccessToken = null;
+        next.CleanupPrevious = previous;
+        next.CleanupDerived = latest;
+    }
+
+    private async Task ExpireAccessOnlyGrantAsync()
+    {
+        Grant expired;
+        lock (guard)
         {
-            string issue = Array.IndexOf(scope, "visuals") >= 0 ? "unexpected_scope_visuals" : "unexpected_scope";
-            lock (guard) { if (!token.IsCancellationRequested) lastConnectIssue = issue; }
+            expired = grant;
+            if (expired == null || expired.RefreshToken != null || expired.Expires > DateTimeOffset.UtcNow) return;
+            grant = null;
         }
-        return next;
+        await RevokeGrantsAsync(expired, expired.CleanupPrevious, expired.CleanupDerived).ConfigureAwait(false);
     }
 
     private static Grant Credentials(Dictionary<string, object> response, string clientId)
@@ -280,19 +366,84 @@ internal sealed class SunoLyricsAuthorization
         return rejected.RefreshToken ?? rejected.AccessToken;
     }
 
-    private async Task RevokeRejectedGrantsAsync(Grant previous, Grant latest)
+    private async Task RevokeGrantsAsync(params Grant[] credentials)
     {
         using (var deadline = new CancellationTokenSource(TimeSpan.FromSeconds(8)))
         {
-            // Try both distinct credentials: issuers can revoke rotated tokens independently.
-            var revokePrevious = RevokeAsync(previous, deadline.Token);
-            if (RevocationToken(previous) == RevocationToken(latest))
+            var requests = new List<Task>();
+            var seen = new HashSet<string>(StringComparer.Ordinal);
+            foreach (var item in credentials)
             {
-                await revokePrevious.ConfigureAwait(false);
-                return;
+                if (item == null) continue;
+                string token = RevocationToken(item);
+                if (token != null && seen.Add(token)) requests.Add(RevokeAsync(item, deadline.Token));
             }
-            await Task.WhenAll(revokePrevious, RevokeAsync(latest, deadline.Token)).ConfigureAwait(false);
+            await Task.WhenAll(requests).ConfigureAwait(false);
         }
+    }
+
+    private enum StoredGrantMigration { Unavailable, Deferred, Connected }
+
+    private async Task<StoredGrantMigration> MigrateStoredGrantAsync(bool allowProviderVisuals, CancellationToken token)
+    {
+        Grant legacy;
+        lock (guard)
+        {
+            token.ThrowIfCancellationRequested();
+            legacy = grant;
+        }
+        if (legacy == null || legacy.CurrentBaseScope) return StoredGrantMigration.Unavailable;
+
+        Dictionary<string, object> response;
+        try
+        {
+            response = await PostAsync("/token/", new FormUrlEncodedContent(new Dictionary<string, string>
+            {
+                { "grant_type", "refresh_token" }, { "client_id", legacy.ClientId },
+                { "refresh_token", legacy.RefreshToken }, { "resource", Resource }, { "scope", Scope }
+            }), token).ConfigureAwait(false);
+        }
+        catch (Exception error)
+        {
+            if (!IsConnectionError(error)) throw;
+            response = null;
+        }
+
+        string denial = Value(response, "error");
+        bool terminalDenial = denial == "invalid_grant" || denial == "invalid_client" ||
+            denial == "invalid_scope" || denial == "unauthorized_client" ||
+            denial == "access_denied" || denial == "unsupported_grant_type" || denial == "invalid_request";
+        if (response == null || (denial != null && !terminalDenial))
+        {
+            lock (guard) { if (!token.IsCancellationRequested) lastConnectIssue = "migration_transient"; }
+            return StoredGrantMigration.Deferred;
+        }
+
+        // A prior visual grant is portable only with both recorded and current explicit permission.
+        bool mayKeepVisualRefresh = allowProviderVisuals && legacy.AllowProviderVisuals;
+        Grant migrated = response.ContainsKey("scope")
+            ? ParseGrant(response, legacy.ClientId, mayKeepVisualRefresh ? legacy.RefreshToken : null, allowProviderVisuals)
+            : null;
+        if (migrated != null)
+        {
+            if (!migrated.AllowProviderVisuals || !mayKeepVisualRefresh)
+                KeepVerifiedAccessOnly(migrated, legacy, Credentials(response, legacy.ClientId));
+            if (PublishGrant(migrated, token)) return StoredGrantMigration.Connected;
+            var issued = Credentials(response, legacy.ClientId);
+            await RevokeGrantsAsync(legacy, issued).ConfigureAwait(false);
+            return StoredGrantMigration.Deferred;
+        }
+
+        lock (guard)
+        {
+            if (!token.IsCancellationRequested && ReferenceEquals(grant, legacy))
+            {
+                grant = null;
+                DeleteGrant();
+            }
+        }
+        await RevokeGrantsAsync(legacy, Credentials(response, legacy.ClientId)).ConfigureAwait(false);
+        return StoredGrantMigration.Unavailable;
     }
 
     private CancellationTokenSource BeginOperation(CancellationToken external)
@@ -306,6 +457,7 @@ internal sealed class SunoLyricsAuthorization
         {
             if (token.IsCancellationRequested) return false;
             if (next.RefreshToken != null) SaveGrant(next);
+            else if (grant != null && grant.RefreshToken != null) DeleteGrant();
             grant = next;
             return true;
         }
@@ -352,13 +504,13 @@ internal sealed class SunoLyricsAuthorization
         }
     }
 
-    private static Grant ParseGrant(Dictionary<string, object> body, string clientId, string previousRefresh)
+    private static Grant ParseGrant(Dictionary<string, object> body, string clientId, string previousRefresh, bool allowProviderVisuals)
     {
         string access = Value(body, "access_token");
         string type = Value(body, "token_type");
         object rawExpiry;
         int seconds;
-        if (access == null || !HasAcceptableScope(body) || !string.Equals(type, "Bearer", StringComparison.OrdinalIgnoreCase) ||
+        if (access == null || !HasAcceptableScope(body, allowProviderVisuals) || !string.Equals(type, "Bearer", StringComparison.OrdinalIgnoreCase) ||
             !body.TryGetValue("expires_in", out rawExpiry) ||
             !int.TryParse(Convert.ToString(rawExpiry, CultureInfo.InvariantCulture), out seconds) || seconds <= 0)
             return null;
@@ -367,19 +519,32 @@ internal sealed class SunoLyricsAuthorization
             ClientId = clientId,
             AccessToken = access,
             RefreshToken = Value(body, "refresh_token") ?? previousRefresh,
-            Expires = DateTimeOffset.UtcNow.AddSeconds(seconds)
+            Expires = DateTimeOffset.UtcNow.AddSeconds(seconds),
+            CurrentBaseScope = true,
+            AllowProviderVisuals = allowProviderVisuals && (HasExactVisualsScope(body) ||
+                (previousRefresh != null && !body.ContainsKey("scope")))
         };
     }
 
-    private static bool HasAcceptableScope(Dictionary<string, object> fields)
+    private static bool HasAcceptableScope(Dictionary<string, object> fields, bool allowProviderVisuals)
     {
         // OAuth omits scope when it matches the authorization request.
         if (fields == null || !fields.ContainsKey("scope")) return true;
+        if (allowProviderVisuals && HasExactVisualsScope(fields)) return true;
         var granted = ReadScopes(fields);
         var requested = Scope.Split(' ');
         foreach (string item in granted)
             if (Array.IndexOf(requested, item) < 0) return false;
-        return Array.IndexOf(granted, "library:read") >= 0;
+        return Array.IndexOf(granted, "api:v0") >= 0 && Array.IndexOf(granted, "library:read") >= 0 &&
+            Array.IndexOf(granted, "profile:read") >= 0;
+    }
+
+    private static bool HasExactVisualsScope(Dictionary<string, object> fields)
+    {
+        var granted = ReadScopes(fields);
+        var requested = Scope.Split(' ');
+        return granted.Length == requested.Length + 1 && Array.IndexOf(granted, "visuals") >= 0 &&
+            Array.TrueForAll(requested, item => Array.IndexOf(granted, item) >= 0);
     }
 
     private static string[] ReadScopes(Dictionary<string, object> fields)
@@ -400,7 +565,15 @@ internal sealed class SunoLyricsAuthorization
                 string clientId = Value(data, "client_id");
                 string refresh = Value(data, "refresh_token");
                 if (clientId == null || refresh == null) return null;
-                return new Grant { ClientId = clientId, RefreshToken = refresh };
+                object allowProviderVisuals;
+                bool allowed = data.TryGetValue("allow_provider_visuals", out allowProviderVisuals) && object.Equals(allowProviderVisuals, true);
+                return new Grant
+                {
+                    ClientId = clientId,
+                    RefreshToken = refresh,
+                    AllowProviderVisuals = allowed,
+                    CurrentBaseScope = Value(data, "approved_base_scope") == Scope
+                };
             }
             finally { Array.Clear(bytes, 0, bytes.Length); }
         }
@@ -410,9 +583,11 @@ internal sealed class SunoLyricsAuthorization
     private void SaveGrant(Grant replacement)
     {
         Directory.CreateDirectory(Path.GetDirectoryName(credentialsPath));
-        var record = new Dictionary<string, string>
+        var record = new Dictionary<string, object>
         {
-            { "client_id", replacement.ClientId }, { "refresh_token", replacement.RefreshToken }
+            { "client_id", replacement.ClientId }, { "refresh_token", replacement.RefreshToken },
+            { "allow_provider_visuals", replacement.AllowProviderVisuals },
+            { "approved_base_scope", Scope }
         };
         var clear = Encoding.UTF8.GetBytes(Json().Serialize(record));
         var temporary = credentialsPath + "." + Guid.NewGuid().ToString("N") + ".tmp";

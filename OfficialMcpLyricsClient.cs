@@ -29,9 +29,12 @@ internal sealed class OfficialMcpLyricsClient {
         AutomaticDecompression=DecompressionMethods.GZip|DecompressionMethods.Deflate
     });
     static readonly UTF8Encoding Utf8=new UTF8Encoding(false,true);
+    static readonly Regex AuthParameter=new Regex(
+        @"\G[ \t]*(?<name>[A-Za-z_][A-Za-z0-9_-]*)[ \t]*=[ \t]*(?:""(?<value>(?:[^""\\]|\\.)*)""|(?<value>[^,\s""]+))[ \t]*(?:,|\z)");
     const string RequestedVersion="2025-11-25";
     const int ResponseLimit=2*LyricsResponse.LocalPayloadLimit+4096;
     readonly HttpClient http;
+    volatile string alignmentTool;
 
     internal OfficialMcpLyricsClient() : this(DefaultHttp) {}
 
@@ -68,10 +71,18 @@ internal sealed class OfficialMcpLyricsClient {
                 var initialized=await Send(json,accessToken,"notifications/initialized",null,null,version,initialize.Session,token)
                     .ConfigureAwait(false);
                 if(initialized.Problem!=null)return new McpLyricFetch(initialized.Problem);
-                var reply=await Send(json,accessToken,"tools/call",2,new {
-                    name="audio_lyrics_alignment",
+                string tool=alignmentTool;
+                if(tool==null) {
+                    var discovery=await DiscoverAlignmentTool(json,accessToken,version,initialize.Session,token).ConfigureAwait(false);
+                    if(discovery.Problem!=null)return new McpLyricFetch(discovery.Problem);
+                    token.ThrowIfCancellationRequested();
+                    alignmentTool=tool=discovery.Name;
+                }
+                var reply=await Send(json,accessToken,"tools/call",100,new {
+                    name=tool,
                     arguments=new {id=id.ToString()}
                 },version,initialize.Session,token).ConfigureAwait(false);
+                if(IsMissingTool(reply.Message))alignmentTool=null;
                 token.ThrowIfCancellationRequested();
                 return reply.Problem==null?ReadToolResult(reply.Message,id.ToString(),json):new McpLyricFetch(reply.Problem);
             }
@@ -89,6 +100,65 @@ internal sealed class OfficialMcpLyricsClient {
         internal Dictionary<string,object> Message;
     }
 
+    sealed class ToolDiscovery {
+        internal string Name,Problem;
+    }
+
+    async Task<ToolDiscovery> DiscoverAlignmentTool(JavaScriptSerializer json,string accessToken,
+        string version,string session,CancellationToken cancellation) {
+        string cursor=null,found=null;
+        var visited=new HashSet<string>(StringComparer.Ordinal);
+        for(int page=0;page<8;page++) {
+            var reply=await Send(json,accessToken,"tools/list",2+page,cursor==null?null:new {cursor=cursor},version,session,cancellation)
+                .ConfigureAwait(false);
+            if(reply.Problem!=null)return new ToolDiscovery{Problem=reply.Problem};
+            var message=reply.Message;
+            if(message==null)return new ToolDiscovery{Problem="error"};
+            if(message.ContainsKey("error"))return new ToolDiscovery{Problem=DispatchError(Row(Value(message,"error")))};
+            var result=Row(Value(message,"result"));
+            var tools=Value(result,"tools") as object[];
+            if(tools==null)return new ToolDiscovery{Problem="error"};
+            foreach(object entry in tools) {
+                var tool=Row(entry);
+                string name=Value(tool,"name") as string;
+                if(!IsAlignmentTool(name)||!AcceptsClipId(Row(Value(tool,"inputSchema"))))continue;
+                if(found!=null)return new ToolDiscovery{Problem="error"};
+                found=name;
+            }
+            object next=Value(result,"nextCursor");
+            if(next==null||Object.Equals(next,""))return new ToolDiscovery{Name=found,Problem=found==null?"error":null};
+            cursor=next as string;
+            if(cursor==null||cursor.Length>2048||!visited.Add(cursor))
+                return new ToolDiscovery{Problem="error"};
+        }
+        return new ToolDiscovery{Problem="error"};
+    }
+
+    static bool IsAlignmentTool(string name) {
+        return name=="audio-lyrics-alignment"||name=="audio_lyrics_alignment"||
+            name=="audioLyricsAlignment"||name=="getAudioLyricsAlignment";
+    }
+
+    static bool AcceptsClipId(Dictionary<string,object> schema) {
+        var properties=Row(Value(schema,"properties"));
+        var id=Row(Value(properties,"id"));
+        object type=Value(schema,"type");
+        if((type!=null&&!Object.Equals(type,"object"))||!Object.Equals(Value(id,"type"),"string"))return false;
+        object requirement=Value(schema,"required");
+        if(requirement==null)return true;
+        var required=requirement as object[];
+        return required!=null&&(required.Length==0||(required.Length==1&&Object.Equals(required[0],"id")));
+    }
+
+    static bool IsMissingTool(Dictionary<string,object> message) {
+        var error=Row(Value(message,"error"));
+        var data=Row(Value(error,"data"));
+        object code=Value(data,"code");
+        if(Object.Equals(code,"tool_not_found")||Object.Equals(code,"unknown_tool"))return true;
+        string text=Value(error,"message") as string;
+        return Object.Equals(Value(error,"code"),-32602)&&text!=null&&
+            text.StartsWith("Unknown tool:",StringComparison.OrdinalIgnoreCase);
+    }
     async Task<Reply> Send(JavaScriptSerializer json,string accessToken,string method,int? id,object parameters,
         string version,string session,CancellationToken cancellation) {
         using(var request=new HttpRequestMessage(HttpMethod.Post,Endpoint)) {
@@ -103,6 +173,8 @@ internal sealed class OfficialMcpLyricsClient {
             request.Content=new StringContent(json.Serialize(body),Utf8,"application/json");
             using(var response=await http.SendAsync(request,HttpCompletionOption.ResponseHeadersRead,cancellation).ConfigureAwait(false)) {
                 int status=(int)response.StatusCode;
+                if(status==403&&HasInsufficientScopeChallenge(response.Headers.WwwAuthenticate))
+                    return new Reply {Problem="insufficient-scope"};
                 if(status==401||status==403)return new Reply {Problem="unauthorized"};
                 if(status==408||status==429||status>=500||(status==404&&session!=null))return new Reply {Problem="transient"};
                 if(!response.IsSuccessStatusCode)return new Reply {Problem="error"};
@@ -217,11 +289,23 @@ internal sealed class OfficialMcpLyricsClient {
         return found;
     }
 
+    static bool HasInsufficientScopeChallenge(IEnumerable<AuthenticationHeaderValue> challenges) {
+        foreach(var challenge in challenges) {
+            if(!String.Equals(challenge.Scheme,"Bearer",StringComparison.OrdinalIgnoreCase)||
+                String.IsNullOrEmpty(challenge.Parameter))continue;
+            foreach(Match parameter in AuthParameter.Matches(challenge.Parameter)) {
+                if(String.Equals(parameter.Groups["name"].Value,"error",StringComparison.OrdinalIgnoreCase)&&
+                    parameter.Groups["value"].Value=="insufficient_scope")return true;
+            }
+        }
+        return false;
+    }
     static string DispatchError(Dictionary<string,object> error) {
         var data=Row(Value(error,"data"))??Row(Value(error,"error"))??error;
         object code=Value(data,"code");
+        if(Object.Equals(code,"insufficient_scope"))return "insufficient-scope";
         if(Object.Equals(code,401)||Object.Equals(code,403)||Object.Equals(code,"unauthorized")||
-            Object.Equals(code,"forbidden")||Object.Equals(code,"insufficient_scope"))return "unauthorized";
+            Object.Equals(code,"forbidden"))return "unauthorized";
         if(Object.Equals(code,408)||Object.Equals(code,429)||Object.Equals(code,"rate_limited")||
             Object.Equals(code,"temporarily_unavailable"))return "transient";
         return "error";

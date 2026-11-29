@@ -16,6 +16,7 @@ public static class OfficialMcpLyricsTransportTests {
     const string DummyBearer="mock-token.with_symbols~=";
     const string Version="2025-06-18";
     const string Session="mock-stream-session-1";
+    const int CallId=100;
     static readonly JavaScriptSerializer Json=new JavaScriptSerializer();
 
     static void Check(bool ok,string assertion) {
@@ -40,6 +41,13 @@ public static class OfficialMcpLyricsTransportTests {
         return new HttpResponseMessage(HttpStatusCode.Accepted);
     }
 
+    static object Tool(string name,string kind="string",string[] required=null) {
+        return new {name=name,inputSchema=new {type="object",properties=new {id=new {type=kind}},required=required??new[]{"id"}}};
+    }
+
+    static HttpResponseMessage List(int id=2,params object[] entries) {
+        return Response(Envelope(id,new {tools=entries.Length==0?new[]{Tool("audio-lyrics-alignment")}:entries}));
+    }
     static object Payload(string id,string status,object words) {
         return new {audio_id=id,status=status,words=words};
     }
@@ -109,18 +117,22 @@ public static class OfficialMcpLyricsTransportTests {
                 Check((string)body["method"]=="notifications/initialized"&&!body.ContainsKey("id"),"Initialized notification");
                 return Task.FromResult(Initialized());
             }
-            Check(n==3&&(int)body["id"]==2&&(string)body["method"]=="tools/call","Tool request");
+            if(n==3) {
+                Check((int)body["id"]==2&&(string)body["method"]=="tools/list","Discovers the server's exact advertised operation");
+                return Task.FromResult(List());
+            }
+            Check(n==4&&(int)body["id"]==CallId&&(string)body["method"]=="tools/call","Tool request");
             var call=(Dictionary<string,object>)body["params"];
             var arguments=(Dictionary<string,object>)call["arguments"];
-            Check((string)call["name"]=="audio_lyrics_alignment"&&arguments.Count==1&&(string)arguments["id"]==Id,"Exact alignment tool and clip argument");
-            return Task.FromResult(Response(Envelope(2,TextToolResult(Payload(Id,"complete",ValidWords())))));
+            Check((string)call["name"]=="audio-lyrics-alignment"&&arguments.Count==1&&(string)arguments["id"]==Id,"Exact alignment tool and clip argument");
+            return Task.FromResult(Response(Envelope(CallId,TextToolResult(Payload(Id,"complete",ValidWords())))));
         });
         var result=Fetch(handler,Id.ToUpperInvariant());
         State(result,"complete","Typed content text");
         var lines=LyricsResponse.LocalPayload(result.Json,Id);
         Check(lines.Length==2&&lines[0].text=="Measured word"&&lines[1].start==3.0,"Raw JSON safely round trips into player data");
         Check(result.Json.Contains("\"p_align\":0.99"),"Official word parameters preserved");
-        Check(handler.Calls==3,"Single initialization and exact tool call");
+        Check(handler.Calls==4,"Single initialization, discovery and exact tool call");
     }
 
     // Tiny reads split UTF-8 code points and SSE metadata. The stream stays open after
@@ -172,21 +184,21 @@ public static class OfficialMcpLyricsTransportTests {
     static void StreamingAndStructured() {
         string alternate=Envelope(21,TextToolResult(Payload(OtherId,"complete",ValidWords())));
         string notification=Json.Serialize(new {jsonrpc="2.0",method="notifications/message",@params=new {message="progress"}});
-        string match=Envelope(2,new {structuredContent=Payload(Id,"complete",new[]{new {word="\u6b4c",start_s=6,end_s=7,success=true}})});
+        string match=Envelope(CallId,new {structuredContent=Payload(Id,"complete",new[]{new {word="\u6b4c",start_s=6,end_s=7,success=true}})});
         int comma=match.IndexOf(',');
         var contents=Encoding.UTF8.GetBytes("\uFEFF: primed\r\n\r\ndata: "+alternate+"\r\n\r\n"+
             "data: "+notification+"\n\n"+"event: message\r"+"data: "+match.Substring(0,comma+1)+"\r"+
             "data: "+match.Substring(comma+1)+"\r\r");
         var stream=new StreamFixture(contents);
-        var accepts=Scripted(Init(false),Initialized(),StreamResponse(stream,"text/event-stream"));
+        var accepts=Scripted(Init(false),Initialized(),Response("data: "+Envelope(2,new {tools=new[]{Tool("audio-lyrics-alignment")}})+"\n\n","text/event-stream"),StreamResponse(stream,"text/event-stream"));
         var result=Fetch(accepts);
         State(result,"complete","SSE structured content");
         Check(LyricsResponse.LocalPayload(result.Json,Id).Single().text=="\u6b4c","UTF-8 payload across partial reads");
-        Check(accepts.Calls==3,"Stateless server handshake and call");
+        Check(accepts.Calls==4,"Stateless server handshake, SSE discovery and call");
     }
 
     static void StatusAndTrust() {
-        Func<object,McpLyricFetch> tool=result=>Fetch(Scripted(Init(),Initialized(),Response(Envelope(2,result))));
+        Func<object,McpLyricFetch> tool=result=>Fetch(Scripted(Init(),Initialized(),List(),Response(Envelope(CallId,result))));
         State(tool(TextToolResult(Payload(Id,"processing",null))),"processing","Processing result");
         State(tool(TextToolResult(Payload(Id,"unavailable",null))),"unavailable","Permanent unavailability");
         var instrumental=tool(TextToolResult(Payload(Id,"complete",new object[0])));
@@ -197,7 +209,10 @@ public static class OfficialMcpLyricsTransportTests {
         State(tool(TextToolResult(Payload(OtherId,"complete",ValidWords()))),"error","Wrong audio ID");
         State(tool(TextToolResult(Payload(OtherId,"processing",null))),"error","Wrong audio ID with processing status");
         State(tool(TextToolResult(Payload(Id,"complete",ValidWords()),true)),"error","Tool flagged as error, even with plausible words");
-        State(tool(TextToolResult(new {code="insufficient_scope"},true)),"unauthorized","Dispatched tool authorization error");
+        State(tool(TextToolResult(new {error="access token lacks a required scope: profile:read",code="insufficient_scope"},true)),
+            "insufficient-scope","Dispatched explicit insufficient scope");
+        State(tool(TextToolResult(new {message="insufficient_scope",code="unauthorized"},true)),
+            "unauthorized","Text mentioning scope is not a typed failure");
         State(tool(TextToolResult(new {code="rate_limited"},true)),"transient","Dispatched tool transient error");
         State(tool(new {isError="false",structuredContent=Payload(Id,"complete",ValidWords())}),"error","Malformed isError flag");
         var ambiguous=new {content=new[]{
@@ -206,15 +221,29 @@ public static class OfficialMcpLyricsTransportTests {
         }};
         State(tool(ambiguous),"error","Multiple conflicting content blocks");
 
-        string injected=Json.Serialize(new {jsonrpc="2.0",id=2,result=TextToolResult(Payload(Id,"complete",ValidWords())),
+        string injected=Json.Serialize(new {jsonrpc="2.0",id=CallId,result=TextToolResult(Payload(Id,"complete",ValidWords())),
             error=new {code=-32603}});
-        State(Fetch(Scripted(Init(),Initialized(),Response(injected))),"error","Envelope cannot combine error and result");
-        string dispatched=Json.Serialize(new {jsonrpc="2.0",id=2,error=new {code=-32603,data=new {code="unauthorized"}}});
-        State(Fetch(Scripted(Init(),Initialized(),Response(dispatched))),"unauthorized","RPC-dispatched authorization error");
-        State(Fetch(Scripted(Init(),Initialized(),Response(Envelope(1,TextToolResult(Payload(Id,"complete",ValidWords())))))),"error","Wrong response request ID");
+        State(Fetch(Scripted(Init(),Initialized(),List(),Response(injected))),"error","Envelope cannot combine error and result");
+        string dispatched=Json.Serialize(new {jsonrpc="2.0",id=CallId,error=new {code=-32603,data=new {code="unauthorized"}}});
+        State(Fetch(Scripted(Init(),Initialized(),List(),Response(dispatched))),"unauthorized","RPC-dispatched authorization error");
+        State(Fetch(Scripted(Init(),Initialized(),List(),Response(Envelope(1,TextToolResult(Payload(Id,"complete",ValidWords())))))),"error","Wrong response request ID");
 
         State(Fetch(Scripted(new HttpResponseMessage(HttpStatusCode.Unauthorized))),"unauthorized","HTTP 401");
-        State(Fetch(Scripted(new HttpResponseMessage(HttpStatusCode.Forbidden))),"unauthorized","HTTP 403");
+        State(Fetch(Scripted(new HttpResponseMessage(HttpStatusCode.Forbidden))),"unauthorized","Unqualified HTTP 403");
+        var scopeDenied=new HttpResponseMessage(HttpStatusCode.Forbidden);
+        scopeDenied.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Basic","realm=\"unrelated\""));
+        scopeDenied.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Bearer","realm=\"Suno\", error=\"insufficient_scope\", scope=\"profile:read\""));
+        State(Fetch(Scripted(scopeDenied)),"insufficient-scope","HTTP 403 with typed Bearer challenge");
+        var scopeMentioned=new HttpResponseMessage(HttpStatusCode.Forbidden);
+        scopeMentioned.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Bearer",
+            "realm=\"message with , error=insufficient_scope\", error=\"invalid_token\""));
+        State(Fetch(Scripted(scopeMentioned)),"unauthorized","Scope text inside another header parameter is not a typed failure");
+        var otherScheme=new HttpResponseMessage(HttpStatusCode.Forbidden);
+        otherScheme.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Basic","error=insufficient_scope"));
+        State(Fetch(Scripted(otherScheme)),"unauthorized","Scope parameter on another auth scheme is unqualified");
+        var inconsistentStatus=new HttpResponseMessage(HttpStatusCode.Unauthorized);
+        inconsistentStatus.Headers.WwwAuthenticate.Add(new AuthenticationHeaderValue("Bearer","error=insufficient_scope"));
+        State(Fetch(Scripted(inconsistentStatus)),"unauthorized","HTTP challenge requires forbidden status");
         State(Fetch(Scripted(new HttpResponseMessage((HttpStatusCode)429))),"transient","HTTP 429");
         State(Fetch(Scripted(Init(),Initialized(),new HttpResponseMessage(HttpStatusCode.NotFound))),"transient","Expired issued session");
         var redirect=new HttpResponseMessage(HttpStatusCode.Found);
@@ -232,6 +261,57 @@ public static class OfficialMcpLyricsTransportTests {
         Check(never.Calls==0,"Invalid input does not trigger network");
     }
 
+    static void DiscoverySafetyAndCache() {
+        var handler=new Handler((request,body,number,token)=>{
+            string method=(string)body["method"];
+            if(number==1||number==6) {
+                Check(method=="initialize","Each fetch initializes its own transport session");
+                return Task.FromResult(Init());
+            }
+            if(number==2||number==7) {
+                Check(method=="notifications/initialized","Each fetch acknowledges initialization");
+                return Task.FromResult(Initialized());
+            }
+            if(number==3) {
+                Check(method=="tools/list"&&!body.ContainsKey("params"),"First page has no cursor");
+                return Task.FromResult(Response(Envelope(2,new {tools=new[]{Tool("audio-listen"),Tool("audio-lyrics-alignment","number")},
+                    nextCursor="mock-page-2"})));
+            }
+            if(number==4) {
+                var fields=(Dictionary<string,object>)body["params"];
+                Check(method=="tools/list"&&(string)fields["cursor"]=="mock-page-2","Uses the official next cursor");
+                return Task.FromResult(List(3,Tool("getAudioLyricsAlignment")));
+            }
+            Check((number==5||number==8)&&method=="tools/call","Cache skips discovery after a positive unambiguous result");
+            var call=(Dictionary<string,object>)body["params"];
+            Check((string)call["name"]=="getAudioLyricsAlignment","Calls only the matching advertised exact alias");
+            return Task.FromResult(Response(Envelope(CallId,TextToolResult(Payload(Id,"complete",ValidWords())))));
+        });
+        using(var http=new HttpClient(handler)) {
+            var client=new OfficialMcpLyricsClient(http);
+            State(client.FetchAsync(Id,DummyBearer,CancellationToken.None).GetAwaiter().GetResult(),"complete","Paged exact discovery");
+            State(client.FetchAsync(Id,DummyBearer,CancellationToken.None).GetAwaiter().GetResult(),"complete","Cached alias");
+        }
+        Check(handler.Calls==8,"First fetch lists two pages and the second lists none");
+
+        var declaredId=new {name="audio-lyrics-alignment",inputSchema=new {properties=new {id=new {type="string"}}}};
+        var terminal=Response(Envelope(2,new {tools=new[]{declaredId},nextCursor=""}));
+        var complete=Response(Envelope(CallId,TextToolResult(Payload(Id,"complete",ValidWords()))));
+        State(Fetch(Scripted(Init(),Initialized(),terminal,complete)),
+            "complete","Declared string id with omitted optional JSON Schema keywords and terminal cursor");
+        var ambiguous=Scripted(Init(),Initialized(),List(2,Tool("audio-lyrics-alignment"),Tool("audio_lyrics_alignment")));
+        State(Fetch(ambiguous),"error","Multiple supported tool aliases are ambiguous");
+        Check(ambiguous.Calls==3,"Ambiguous advertisement never invokes a tool");
+
+        var wrongId=Scripted(Init(),Initialized(),List(2,Tool("audio_lyrics_alignment","string",new[]{"id","question"}),Tool("unrelated")));
+        State(Fetch(wrongId),"error","Tool requiring other arguments is unsupported");
+        Check(wrongId.Calls==3,"Unmatched schemas never invoke a tool");
+
+        Func<int,HttpResponseMessage> repeating=id=>Response(Envelope(id,new {tools=new[]{Tool("unrelated")},nextCursor="never-ends"}));
+        var loop=Scripted(Init(),Initialized(),repeating(2),repeating(3));
+        State(Fetch(loop),"error","Repeated pagination cursor fails closed");
+        Check(loop.Calls==4,"Repeated cursor bounds discovery");
+    }
     static void SizeAndCancellation() {
         var stream=new StreamFixture(null,4*1024*1024);
         State(Fetch(Scripted(StreamResponse(stream,"application/json"))),"error","Stream without Content-Length hits response size cap");
@@ -259,6 +339,7 @@ public static class OfficialMcpLyricsTransportTests {
         HandshakeAndText();
         StreamingAndStructured();
         StatusAndTrust();
+        DiscoverySafetyAndCache();
         SizeAndCancellation();
         Console.WriteLine("PASS official MCP transport");
         return 0;
