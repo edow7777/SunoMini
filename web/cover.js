@@ -3,7 +3,7 @@
   const $ = id => document.getElementById(id);
   const localCover = window.location?.hash === '#player';
   let video = $('motion');
-  let track = null, lastGood = 0, song = '', image = '', motion = '', lineKey = '';
+  let track = null, lastGood = 0, song = '', image = '', motion = '', displayedLyrics = null;
   let connectionStatus = 'waiting', displayError = false, pollPending = false, pollTimer;
   const outgoing = $('outgoing-art'), fadeDuration = 600;
   let artGeneration = 0, artFade = null, artWaiting = false, artTimeout, artTransitions = 0;
@@ -114,7 +114,7 @@
   function safeMedia(value) {
     try {const u = new URL(value); return u.protocol === 'https:' && !u.username && !u.password && !u.port && (u.hostname.endsWith('.suno.ai') || u.hostname.endsWith('.suno.com')) ? u.href : '';} catch {return '';}
   }
-  function resetLyrics() { lineKey = ''; for (const id of ['previous','current','next','message']) $(id).textContent = ''; }
+  function resetLyrics() { displayedLyrics = null; for (const id of ['previous','current','next','message']) $(id).textContent = ''; }
   function clearIfStale() {
     // Keep the current card through a brief missed response instead of flashing/loading again.
     if (performance.now() - lastGood < 3500) return;
@@ -208,23 +208,31 @@
       const position = SunoLyricsTimeline.position(track);
       const lines = track.media?.id === track.id ? track.media.lines || [] : [];
       const current = SunoLyricsTimeline.at(lines, position);
-      const key = `${track.id}:${lines.length}:${current.index}`;
-      if (key !== lineKey) {
-        lineKey = key;
-        const line = lines[current.index];
-        $('previous').textContent = lines[current.index - 1]?.text || '';
-        $('next').textContent = lines[current.index + 1]?.text || '';
-        $('current').textContent = line?.text || '';
+      const source = track.media?.lyricsSource;
+      const text = lines[current.index]?.text || '';
+      const blankCue = source === 'local-lrc' && current.index >= 0 && text === '';
+      const previous = blankCue ? '' : lines[current.index - 1]?.text || '';
+      const next = blankCue ? '' : lines[current.index + 1]?.text || '';
+      if (!displayedLyrics || displayedLyrics.text !== text || displayedLyrics.previous !== previous || displayedLyrics.next !== next) {
+        displayedLyrics = {text, previous, next};
+        $('previous').textContent = previous;
+        $('next').textContent = next;
+        $('current').textContent = text;
       }
       const status = (track.media?.id === track.id && track.media.lyricsStatus) || 'waiting';
-      $('message').textContent = lines.length ? (current.index < 0 ? 'INTRO' : !current.active && position - lines[current.index].end > 3 ? 'INSTRUMENTAL' : '') : localCover ?
+      $('message').textContent = lines.length ? (current.index < 0 ? 'INTRO' : source !== 'local-lrc' && !current.active && position - lines[current.index].end > 3 ? 'INSTRUMENTAL' : '') : localCover ?
         ({
           waiting: '同期歌詞を待っています。表示されない場合は、本体の歌詞カバーで「公式の歌詞を開く」を選んでください',
           auth: 'SUNOがログインを求めています。本体の「SUNO画面」を確認してください',
           forbidden: 'SUNO側でこの曲の歌詞の表示が拒否されました（403）',
           'rate-limited': 'SUNO側でアクセスが制限されています。時間を置いてSUNO画面を確認してください',
           error: 'SUNOから歌詞を受け取れませんでした。本体の「SUNO画面」を確認してください',
-          unavailable: 'この曲の同期歌詞はありません'
+          unavailable: 'この曲の同期歌詞はありません',
+          'mcp-processing': 'Sunoで同期歌詞を準備しています',
+          'mcp-transient': 'Sunoに接続できません。しばらくしてから自動で再試行します',
+          'mcp-unauthorized': '本体の「歌詞設定」からSunoに再接続してください',
+          'mcp-error': 'Sunoからこの曲の同期歌詞を取得できませんでした',
+          'mcp-unavailable': 'Sunoにこの曲の同期歌詞はありません'
         }[status] || '同期歌詞の取得状態を確認してください') : '';
       $('time').textContent = time(position); $('duration').textContent = time(track.duration);
       $('progress').style.width = `${track.duration ? position / track.duration * 100 : 0}%`;

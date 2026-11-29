@@ -1,7 +1,9 @@
 using System;
 using System.IO;
 using System.Reflection;
+using System.Threading;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 
 sealed class LyricsConsentPlayer : PlayerForm {
@@ -43,6 +45,21 @@ static class LyricsConsentTests {
     static string SelectedRegistration(PlayerForm form) {
         var control = Get(form, "playlists");
         return ((PlaylistEntry)control.GetType().GetProperty("SelectedItem").GetValue(control, null)).Url;
+    }
+
+    static Track PublishedTrack(PlayerForm form) {
+        return new JavaScriptSerializer().Deserialize<Snapshot>((string)Call(form, "StateWithLyricsDiagnostics")).track;
+    }
+
+    static Track WaitForSource(PlayerForm form, string source) {
+        var until = DateTime.UtcNow.AddSeconds(8);
+        do {
+            Call(form, "Render");
+            Track track = PublishedTrack(form);
+            if (track.media != null && track.media.lyricsSource == source) return track;
+            Thread.Sleep(30);
+        } while (DateTime.UtcNow < until);
+        throw new Exception("Timed out waiting for lyrics source: " + source);
     }
 
     [STAThread]
@@ -90,9 +107,66 @@ static class LyricsConsentTests {
                 snapshot.playlistUrl = "https://suno.com/playlist/11111111-2222-3333-4444-555555555555";
                 Check(Call(form, "CurrentLyricsSongId") == null, "the reader rejects a snapshot from another registration");
                 snapshot.playlistUrl = SelectedRegistration(form);
+                const string otherSong = "12345678-bbbb-cccc-dddd-eeeeeeeeeeee";
+                string localDirectory = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "data", "suno-lyrics");
+                Directory.CreateDirectory(localDirectory);
+                string localPath = Path.Combine(localDirectory, song + ".json");
+                string wrongSongPayload = "{\"status\":\"complete\",\"audio_id\":\"" + otherSong + "\",\"words\":[" +
+                    "{\"word\":\"[Verse]\\n\",\"success\":true,\"start_s\":0,\"end_s\":1}," +
+                    "{\"word\":\"measured\",\"success\":true,\"start_s\":4.25,\"end_s\":5}," +
+                    "{\"word\":\" unmeasured\",\"success\":false,\"start_s\":5,\"end_s\":10}," +
+                    "{\"word\":\"!\\r\\n\\r\\nAnother \u884c\",\"success\":true,\"start_s\":12,\"end_s\":14}," +
+                    "{\"word\":\"\\nonly the text\",\"success\":false,\"start_s\":15,\"end_s\":20}]}";
+                File.WriteAllText(localPath, wrongSongPayload);
                 Call(form, "Render");
+                Check(((string)Get(form, "publicState")).Contains(lyric), "opted-in rendering publishes synchronized lines to OBS");
+                Thread.Sleep(300);
+                Call(form, "Render");
+                Check(PublishedTrack(form).media.lyricsSource == "webview", "a wrong-ID local payload keeps the public-page fallback");
+                File.WriteAllText(localPath, wrongSongPayload.Replace(otherSong, song));
+                track.position=4.5;track.positionObservedAt=1785000000123;track.positionRate=1;
+                var measured = WaitForSource(form, "suno-mcp");
+                var lines = measured.media.lines;
+                Check(measured.id == song && measured.media.id == song && measured.media.lyricsHttpStatus == 0 &&
+                    measured.media.image == track.media.image && measured.playing && lines.Length == 2,
+                    "valid local alignment is recovered on retry and is published only for the current track with its cover and playback");
+                Check(measured.position == 4.5 && measured.positionObservedAt == 1785000000123 && measured.positionRate == 1,
+                    "the native state and local media copy preserve the source audio measurement");
+                Check(lines[0].text == "measured unmeasured!" && lines[0].start == 4.25 && lines[0].end == 5 && lines[0].words.Length == 1 &&
+                    lines[1].text == "Another \u884c" && lines[1].start == 12 && lines[1].end == 14 && lines[1].words.Length == 1,
+                    "newline boundaries and text are preserved with measured timings only and headers omitted");
+                track.position = 13;track.playing = false;track.positionRate=0;
+                var paused = WaitForSource(form, "suno-mcp");
+                Check(!paused.playing && paused.position == 13 && paused.media.lines.Length == 2, "the measured timeline remains attached to paused media time");
+                string manualPath=Path.Combine(localDirectory,song+".lrc");
+                const string manualText="Manual \u6b4c\u8a5e";
+                string manualCue="[ti:Fixture]\r\n[00:10.25][00:20.5]"+manualText+
+                    "\r\n[00:14.000]\r\n[00:24]Last cue\r\n[offset:+250]";
+                File.WriteAllText(manualPath,manualCue,new System.Text.UTF8Encoding(true));
+                var manual=WaitForSource(form,"local-lrc");
+                var manualLines=manual.media.lines;
+                Check(manualLines.Length==4&&manualLines[0].start==10&&manualLines[0].text==manualText&&
+                    manualLines[1].start==13.75&&manualLines[1].text==""&&manualLines[2].start==20.25&&
+                    manualLines[2].text==manualText&&manualLines[3].start==23.75&&manualLines[3].text=="Last cue",
+                    "exact-song LRC overrides automatic timing with offset, repeated cues and an explicit blank");
+                Check(Array.TrueForAll(manualLines,line=>line.end==null&&line.words.Length==0),
+                    "the local line onset has no fabricated end time or word timing");
+                Check(manual.media.image==track.media.image&&!manual.playing&&manual.position==13,
+                    "the LRC preserves the paused playback and cover");
+                File.WriteAllText(manualPath,"[ti:Metadata only]\r\n[00:62.0]Corrupt timing");
+                WaitForSource(form,"suno-mcp");
+                Check(PublishedTrack(form).media.lines[0].text=="measured unmeasured!",
+                    "a corrupt user LRC restores the existing official fallback");
+                track.id = otherSong;
+                track.media = new TrackMedia {id=otherSong,image="https://cdn1.suno.ai/fixture.jpg",lines=new LyricLine[0]};
+                Call(form, "Render");
+                Check(PublishedTrack(form).id == otherSong && PublishedTrack(form).media.lines.Length == 0,
+                    "changing track cannot publish the previous local alignment");
+                track.id=song;track.media.id=song;track.playing=true;
+                WaitForSource(form, "suno-mcp");
+                File.WriteAllText(manualPath,manualCue);
+                WaitForSource(form,"local-lrc");
                 var optedInSnapshot = (string)Get(form, "publicState");
-                Check(optedInSnapshot.Contains(lyric), "opted-in rendering publishes synchronized lines to OBS");
 
                 var previousGeneration = (int)Get(form, "lyricsConsentVersion");
                 ledger.Observe("https://studio-api-prod.suno.com/api/gen/" + song + "/aligned_lyrics/v2/", 200);
@@ -102,11 +176,12 @@ static class LyricsConsentTests {
                 Check(ledger.CachedSongCount == 0 && (int)Get(form, "lyricsConsentVersion") != previousGeneration,
                     "revoking clears response diagnostics and invalidates pending observations");
                 var published = (string)Get(form, "publicState");
-                Check(!published.Contains(lyric) && track.media.lines.Length == 0, "revoking clears cached lyrics and the OBS snapshot");
+                Check(!published.Contains("measured unmeasured!") && !published.Contains(lyric) && !published.Contains(manualText) && track.media.lines.Length == 0,
+                    "revoking clears cached lyrics and the OBS snapshot");
                 Check(published.Contains("\"lyricsEnabled\":false") && published.Contains("fixture.jpg") &&
                     published.Contains("\"playing\":true"), "revoking keeps the cover and active playback in the OBS snapshot");
                 Set(form, "publicState", optedInSnapshot);
-                Check(!((string)Call(form, "StateWithLyricsDiagnostics")).Contains(lyric),
+                Check(!((string)Call(form, "StateWithLyricsDiagnostics")).Contains(manualText),
                     "the state endpoint also suppresses stale lines while revocation is applied");
                 Call(form, "FollowLyrics", song);
                 Check(Get(form, "lyricsReader") == null, "declined or revoked access cannot start the official reader");

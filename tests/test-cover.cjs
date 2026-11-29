@@ -15,7 +15,7 @@ async function harness(hash=''){
     cloneNode(){const result=video();result.dataset={...this.dataset};result.src=this.src;return result;},replaceWith(next){elements.motion=next;replacements++;},removeAttribute(name){delete this[name];}};}
   elements.motion=video();
   const state={connected:true,index:0,count:1,lyricsEnabled:true,track:{id:'test',title:'Track',artist:'Artist',playing:true,position:2,duration:100,media:{id:'test',video:'https://cdn1.suno.ai/cover.mp4',lines:[{text:'Lyric',start:0,end:10}],lyricsStatus:'ready'}}};
-  const context={window:{location:{hash},addEventListener:(name,f)=>events[name]=f},document:{hidden:false,getElementById:el,createElement:canvas,addEventListener:(name,f)=>events[name]=f},performance:{now:()=>now},URL,AbortSignal,Promise,
+  const context={window:{location:{hash},addEventListener:(name,f)=>events[name]=f},document:{hidden:false,getElementById:el,createElement:canvas,addEventListener:(name,f)=>events[name]=f},performance:{now:()=>now},Date:{now:()=>10000+now},URL,AbortSignal,Promise,
     getComputedStyle:element=>({opacity:element.style.opacity??'1'}),clearTimeout(){},
     setInterval:f=>{watchdog=f;},setTimeout:(f,delay)=>{if(delay===4000)artDeadline=f;else pollAgain=f;return f;},requestAnimationFrame:f=>{animation=f;},fetch:async()=>({ok:true,json:async()=>state})};
   vm.createContext(context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/lyrics-timeline.js'),'utf8'),context);vm.runInContext(fs.readFileSync(path.join(__dirname,'../web/cover.js'),'utf8'),context);
@@ -54,6 +54,48 @@ if(require.main===module)(async()=>{
     checks.push(hash ? 'player cover shows waiting and error hints and then timed lyrics' :
       'OBS cover keeps art and title during silent lyric wait and renders incoming timed lyrics');
   }
+  const synced=await harness();
+  Object.assign(synced.state.track,{position:9.8,positionObservedAt:10000,positionRate:1});
+  synced.state.track.media.lines=[{text:'Earlier',start:8,end:10},{text:'Next',start:10,end:11}];
+  await synced.poll();
+  synced.tick(150);synced.frame();assert.equal(synced.elements.current.textContent,'Earlier');
+  synced.tick(250);synced.frame();assert.equal(synced.elements.current.textContent,'Next');
+  await synced.poll();synced.frame();assert.equal(synced.elements.current.textContent,'Next');
+  assert.equal(synced.context.SunoLyricsTimeline.position(synced.state.track,15000),11);
+  checks.push('a delayed native sample reaches a measured lyric boundary and an identical poll cannot rewind it');
+  Object.assign(synced.state.track,{position:9.8,positionObservedAt:10250,positionRate:0});
+  await synced.poll();synced.tick(800);synced.frame();assert.equal(synced.elements.current.textContent,'Earlier');
+  Object.assign(synced.state.track,{playing:false,position:9.8,positionObservedAt:10000,positionRate:1});
+  await synced.poll();synced.frame();assert.equal(synced.elements.current.textContent,'Earlier');
+  Object.assign(synced.state.track,{playing:true,position:10.5,positionObservedAt:10800,positionRate:1});
+  await synced.poll();synced.frame();assert.equal(synced.elements.current.textContent,'Next');
+  Object.assign(synced.state.track,{position:8,positionObservedAt:10800,positionRate:0});
+  await synced.poll();synced.frame();assert.equal(synced.elements.current.textContent,'Earlier');
+  Object.assign(synced.state.track,{id:'another',position:0,positionObservedAt:0,positionRate:0});
+  synced.state.track.media={id:'another',lines:[{text:'Independent',start:0,end:3}]};
+  await synced.poll();synced.frame();assert.equal(synced.elements.current.textContent,'Independent');
+  assert.equal(synced.context.SunoLyricsTimeline.position({position:9.8,playing:true,duration:12},15000),9.8);
+  checks.push('stalled, paused, sought, replaced and older samples keep their own media position');
+  const localLrc=await harness();
+  const track=localLrc.state.track;
+  Object.assign(track,{position:6,playing:false});
+  Object.assign(track.media,{lyricsSource:'local-lrc',lines:[
+    {text:'Previous cue',start:1,end:null},{text:'Original',start:2,end:null},
+    {text:'',start:8,end:null},{text:'Next cue',start:9,end:null}
+  ]});
+  const cueTexts=()=>['previous','current','next'].map(id=>localLrc.elements[id].textContent);
+  await localLrc.poll();localLrc.frame();
+  assert.deepEqual(cueTexts(),['Previous cue','Original','']);
+  assert.equal(localLrc.elements.message.textContent,'');
+  track.media.lines=track.media.lines.map(line=>line.text==='Original'?{...line,text:'Edited'}:line);
+  await localLrc.poll();localLrc.frame();
+  assert.deepEqual(cueTexts(),['Previous cue','Edited','']);
+  track.position=8.5;await localLrc.poll();localLrc.frame();
+  assert.deepEqual(cueTexts(),['','','']);
+  assert.equal(localLrc.elements.message.textContent,'');
+  track.position=6;await localLrc.poll();localLrc.frame();
+  assert.deepEqual(cueTexts(),['Previous cue','Edited','']);
+  checks.push('paused LRC replacements refresh visible cues and a timed blank clears all lyric context');
   const moving=await harness();
   for(let t=500;t<=20000;t+=500){if(t===1000||t===6000)moving.resize();moving.tick(t,true,true);}assert.equal(moving.replacements,0);checks.push('normal frames and looping survive resize without reloading');
   const frozen=await harness();frozen.tick(500,true,true);frozen.resize();

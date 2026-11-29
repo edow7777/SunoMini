@@ -32,15 +32,29 @@ public class Track {
     public string cover { get; set; }
     public bool playing { get; set; }
     public double position { get; set; }
+    public long positionObservedAt { get; set; }
+    public double positionRate { get; set; }
     public double duration { get; set; }
     public TrackMedia media { get; set; }
+    internal Track WithMedia(TrackMedia value) { var copy=(Track)MemberwiseClone();copy.media=value;return copy; }
 }
 public class LyricWord { public string text {get;set;} public double start {get;set;} public double end {get;set;} }
-public class LyricLine { public string text {get;set;} public double start {get;set;} public double end {get;set;} public LyricWord[] words {get;set;} }
+public class LyricLine { public string text {get;set;} public double start {get;set;} public double? end {get;set;} public LyricWord[] words {get;set;} }
 public class TrackMedia {
     public string id {get;set;} public string video {get;set;} public string image {get;set;}
     public string coverStatus {get;set;} public string lyricsStatus {get;set;} public int lyricsHttpStatus {get;set;} public LyricLine[] lines {get;set;}
     public string lyricsSource {get;set;}
+    internal TrackMedia WithLocalLyrics(string trackId,LyricLine[] value,string source) {
+        var copy=(TrackMedia)MemberwiseClone();
+        copy.id=trackId;
+        copy.lines=value;copy.lyricsStatus="ready";copy.lyricsSource=source;copy.lyricsHttpStatus=0;
+        return copy;
+    }
+    internal TrackMedia WithConnectionStatus(string trackId,string status) {
+        var copy=(TrackMedia)MemberwiseClone();
+        copy.id=trackId;copy.lyricsStatus="mcp-"+status;
+        return copy;
+    }
 }
 public enum LyricsObserverStage { AwaitingResponse, ResponseReceived, UnsupportedRoute, HttpFailure, BridgeUnavailable, ReadingContent, EmptyContent, OversizedContent, UnsupportedPayload, ContentReadFailed, DocumentChanged, BridgeRejected, Accepted, BridgeCallFailed }
 public sealed class LyricsObserverMetrics {
@@ -196,6 +210,195 @@ public static class LyricsResponse {
         }
         return safe.Count==0?null:safe;
     }
+
+    internal const int LocalPayloadLimit=1024*1024;
+    static readonly System.Text.RegularExpressions.Regex SectionLine=new System.Text.RegularExpressions.Regex(@"^\[[^\[\]]*\](?:\s*\[[^\[\]]*\])*$");
+
+    static bool SungText(string text) {return text.Any(c=>!Char.IsWhiteSpace(c)&&!Char.IsPunctuation(c)&&!Char.IsControl(c));}
+
+    static void FinishLine(List<LyricLine> lines,StringBuilder text,List<LyricWord> words) {
+        string display=text.ToString();
+        if(words.Count>0&&!SectionLine.IsMatch(display.Trim()))
+            lines.Add(new LyricLine{text=display,start=words.Min(w=>w.start),end=words.Max(w=>w.end),words=words.ToArray()});
+        text.Clear();words.Clear();
+    }
+
+    internal static LyricLine[] LocalPayload(string body,string id) {
+        if(body.Length>LocalPayloadLimit)return null;
+        var data=Row(new JavaScriptSerializer{MaxJsonLength=LocalPayloadLimit,RecursionLimit=12}.DeserializeObject(body));
+        if(!String.Equals(Value(data,"audio_id") as string,id,StringComparison.OrdinalIgnoreCase)||!Object.Equals(Value(data,"status"),"complete"))return null;
+        var rows=Rows(Value(data,"words"));
+        if(rows.Length>10000)return null;
+        var lines=new List<LyricLine>();
+        var text=new StringBuilder();var words=new List<LyricWord>();
+        int chars=0;
+        foreach(object value in rows) {
+            var row=Row(value);
+            var token=Value(row,"word") as string;
+            if(token==null)continue;
+            chars+=token.Length;
+            if(token.Length>500||chars>50000)return null;
+            string[] parts=token.Replace("\r\n","\n").Replace('\r','\n').Split('\n');
+            double start=0,end=0;
+            // A token spanning several sung lines has no individual measurement for each part.
+            bool measured=Object.Equals(Value(row,"success"),true)&&parts.Count(SungText)==1&&
+                Number(Value(row,"start_s"),out start)&&Number(Value(row,"end_s"),out end)&&start>=0&&end>start&&end<=86400;
+            for(int i=0;i<parts.Length;i++) {
+                if(i>0)FinishLine(lines,text,words);
+                string part=parts[i];
+                text.Append(part);
+                if(measured&&SungText(part))words.Add(new LyricWord{text=part,start=start,end=end});
+                if(text.Length>500||words.Count>300||lines.Count>2000)return null;
+            }
+        }
+        FinishLine(lines,text,words);
+        return lines.Count==0||lines.Count>2000?null:lines.OrderBy(line=>line.start).ToArray();
+    }
+}
+
+// Polling stays on the UI thread. File I/O and parsing use at most one worker,
+// and a result for an old track or consent is discarded before publication.
+sealed class LocalLyricsStore {
+    internal const string LrcSource="local-lrc";
+    internal const string McpSource="suno-mcp";
+    const int LrcLimit=256*1024, LastMillisecond=86400000;
+    static readonly UTF8Encoding Utf8=new UTF8Encoding(false,true);
+    static readonly System.Text.RegularExpressions.Regex Stamp=new System.Text.RegularExpressions.Regex(
+        @"\G\[([0-9]{1,4}):([0-5][0-9])(?:[.:]([0-9]{1,3}))?\]");
+    static readonly System.Text.RegularExpressions.Regex Metadata=new System.Text.RegularExpressions.Regex(
+        @"^\[([a-zA-Z][a-zA-Z0-9_-]{0,15}):([^\[\]]*)\]$");
+    static readonly LyricWord[] NoMeasuredWords=new LyricWord[0];
+
+    internal sealed class Timeline {
+        internal readonly string Source;
+        internal readonly LyricLine[] Lines;
+        internal readonly DateTime WrittenAt;
+        internal readonly long Length;
+        internal Timeline(string source,LyricLine[] lines,DateTime writtenAt,long length) {
+            Source=source;Lines=lines;WrittenAt=writtenAt;Length=length;
+        }
+    }
+
+    readonly string directory;
+    readonly System.Diagnostics.Stopwatch clock=System.Diagnostics.Stopwatch.StartNew();
+    Task<Timeline> pending;
+    string songId,pendingId;
+    long retryAt;
+    bool checkedCurrent;
+    Timeline timeline;
+
+    public LocalLyricsStore(string data) {directory=Path.Combine(data,"suno-lyrics");}
+
+    public bool HasChecked(string id) {return id!=null&&id==songId&&checkedCurrent;}
+    public Timeline Find(string id) {
+        if(id!=songId) {Clear();songId=id;}
+        if(pending!=null&&pending.IsCompleted) {
+            if(id!=null&&id==pendingId) {
+                checkedCurrent=true;
+                if(pending.Status==TaskStatus.RanToCompletion)timeline=pending.Result;
+            }
+            pending=null;pendingId=null;
+        }
+        if(id!=null&&pending==null&&clock.ElapsedMilliseconds>=retryAt) {
+            retryAt=clock.ElapsedMilliseconds+5000;
+            pendingId=id;
+            var cached=timeline;
+            pending=Task.Run(()=>Load(id,cached));
+        }
+        return timeline;
+    }
+
+    public void Clear() {songId=null;pendingId=null;retryAt=0;timeline=null;checkedCurrent=false;}
+
+    Timeline Load(string id,Timeline cached) {
+        return ReadFile(Path.Combine(directory,id+".lrc"),LrcSource,LrcLimit,cached,ParseLrc) ??
+            ReadFile(Path.Combine(directory,id+".json"),McpSource,LyricsResponse.LocalPayloadLimit,cached,
+                body=>LyricsResponse.LocalPayload(body,id));
+    }
+
+    static Timeline ReadFile(string path,string source,int limit,Timeline cached,Func<string,LyricLine[]> parse) {
+        try {
+            var info=new FileInfo(path);
+            if(!info.Exists)return null;
+            long length=info.Length;
+            DateTime modified=info.LastWriteTimeUtc;
+            if(length<1||length>limit)return null;
+            if(cached!=null&&cached.Source==source&&cached.Length==length&&cached.WrittenAt==modified)return cached;
+            var bytes=new byte[(int)length];
+            using(var file=new FileStream(path,FileMode.Open,FileAccess.Read,FileShare.Read|FileShare.Delete)) {
+                if(file.Length!=length)return null;
+                int offset=0;
+                while(offset<bytes.Length) {
+                    int count=file.Read(bytes,offset,bytes.Length-offset);
+                    if(count==0)return null;
+                    offset+=count;
+                }
+                if(file.ReadByte()!=-1)return null;
+            }
+            if(File.GetLastWriteTimeUtc(path)!=modified)return null;
+            var lines=parse(Utf8.GetString(bytes).TrimStart('\uFEFF'));
+            return lines==null?null:new Timeline(source,lines,modified,length);
+        } catch(IOException) {return null;}
+          catch(UnauthorizedAccessException) {return null;}
+          catch(ArgumentException) {return null;}
+          catch(InvalidOperationException) {return null;}
+    }
+
+    static LyricLine[] ParseLrc(string body) {
+        var rows=new SortedDictionary<int,string>();
+        bool offsetSeen=false,hasText=false;
+        int offset=0;
+        using(var reader=new StringReader(body)) {
+            string raw;
+            while((raw=reader.ReadLine())!=null) {
+                string line=raw.Trim();
+                if(line.Length==0)continue;
+                var metadata=Metadata.Match(line);
+                if(metadata.Success) {
+                    if(String.Equals(metadata.Groups[1].Value,"offset",StringComparison.OrdinalIgnoreCase)) {
+                        if(offsetSeen||!Int32.TryParse(metadata.Groups[2].Value,System.Globalization.NumberStyles.Integer,
+                            System.Globalization.CultureInfo.InvariantCulture,out offset)||offset < -LastMillisecond||offset > LastMillisecond)
+                            return null;
+                        offsetSeen=true;
+                    }
+                    continue;
+                }
+                var stamps=new List<int>();
+                int next=0;
+                var token=Stamp.Match(line);
+                while(token.Success) {
+                    int minutes=Int32.Parse(token.Groups[1].Value,System.Globalization.CultureInfo.InvariantCulture);
+                    int seconds=Int32.Parse(token.Groups[2].Value,System.Globalization.CultureInfo.InvariantCulture);
+                    string fraction=token.Groups[3].Value.PadRight(3,'0');
+                    int tick=(minutes*60+seconds)*1000+
+                        Int32.Parse(fraction,System.Globalization.CultureInfo.InvariantCulture);
+                    if(tick>LastMillisecond||stamps.Count>=2000)return null;
+                    stamps.Add(tick);next+=token.Length;token=token.NextMatch();
+                }
+                if(stamps.Count==0)return null;
+                string text=line.Substring(next).Trim();
+                if(text.Length>500||text.Any(Char.IsControl)||
+                    // A second malformed timing tag or enhanced LRC word tag is unsupported.
+                    System.Text.RegularExpressions.Regex.IsMatch(text,@"^\[\d+:|<\d+:\d+"))return null;
+                hasText|=text.Length>0;
+                foreach(int tick in stamps) {
+                    string existing;
+                    if(rows.TryGetValue(tick,out existing)&&existing!=text)return null;
+                    rows[tick]=text;
+                    if(rows.Count>2000)return null;
+                }
+            }
+        }
+        if(!hasText)return null;
+        var shifted=new SortedDictionary<int,LyricLine>();
+        foreach(var row in rows) {
+            // Conventional positive offset moves the lyrics ahead of their tagged times.
+            int time=Math.Max(0,row.Key-offset);
+            if(time>LastMillisecond)return null;
+            shifted[time]=new LyricLine {text=row.Value,start=time/1000.0,words=NoMeasuredWords};
+        }
+        return shifted.Values.Any(line=>line.text.Length>0)?shifted.Values.ToArray():null;
+    }
 }
 public class PlaybackDiagnostics {
     public bool audioPresent {get;set;} public bool audioPaused {get;set;}
@@ -276,6 +479,11 @@ public class PlayerForm : Form {
     readonly string data;
     readonly JavaScriptSerializer json = new JavaScriptSerializer { MaxJsonLength = 2000000 };
     readonly LyricsObservationLog lyricsObservation=new LyricsObservationLog();
+    readonly LocalLyricsStore localLyrics;
+    readonly SunoLyricsAuthorization lyricsAuthorization;
+    readonly OfficialMcpLyricsClient lyricsClient=new OfficialMcpLyricsClient();
+    readonly ConnectedLyricsReader connectedLyrics;
+    readonly CancellationTokenSource windowLifetime=new CancellationTokenSource();
     Color background {get{return Skin.Background;}}
     Color panel {get{return Skin.Surface;}}
     Color muted {get{return Skin.Muted;}}
@@ -316,6 +524,7 @@ public class PlayerForm : Form {
     CoreWebView2Environment playbackEnvironment;
     OfficialLyricsReader lyricsReader;
     int lyricsConsentVersion;
+    bool lyricsSettingsOpen;
     volatile bool lyricsOutputAllowed;
     SavedSettings settings;
     Snapshot current;
@@ -345,6 +554,9 @@ public class PlayerForm : Form {
 
     public PlayerForm(string[] args) {
         data = Path.Combine(root, "data"); Directory.CreateDirectory(data);
+        localLyrics=new LocalLyricsStore(data);
+        lyricsAuthorization=new SunoLyricsAuthorization(data);
+        connectedLyrics=new ConnectedLyricsReader(FetchConnectedLyrics);
         for (int i = 0; i < args.Length - 1; i++) if (args[i] == "--verify") qaDirectory = args[i + 1];
         for (int i = 0; i < args.Length - 1; i++) {
             if (args[i] == "--verify-cover") {qaDirectory=args[i+1];verifyCover=true;}
@@ -457,7 +669,7 @@ public class PlayerForm : Form {
             try { if(qaDirectory==null&&restorePath==null&&settings.officialLyricsConsent==null)await EditLyricsConsent(); StartServer(); await Initialize(); if(verifyWindow) await VerifyWindow(); else if(verifyModes) await VerifyModes(); else if(verifyPicker) await VerifyPicker(); else if(verifyLibrary) await VerifyLibrary(); else if(verifyCover) await VerifyCover(); else if(qaDirectory!=null&&!verifyCoverFade) await Verify(); if(restorePath!=null) await RestorePlayback(); if(settings.coverDocked&&!coverDocked) await ToggleCoverDock(); if(verifyCoverFade) await VerifyCoverFade(); }
             catch(Exception error) { status.Text="起動できません: "+error.Message; WriteCheck(new {ok=false,version=Program.ReleaseVersion,error=error.Message}); }
         };
-        FormClosing += delegate { closing=true; timer.Stop(); volumeSaveTimer.Stop();volumeSaveTimer.Dispose();Save(); if(listener!=null) listener.Stop(); if(coverWindow!=null) coverWindow.Dispose(); CloseLyricsReader(); web.Dispose(); site.Dispose(); };
+        FormClosing += delegate { closing=true; windowLifetime.Cancel();connectedLyrics.Clear();timer.Stop(); volumeSaveTimer.Stop();volumeSaveTimer.Dispose();Save(); if(listener!=null) listener.Stop(); if(coverWindow!=null) coverWindow.Dispose(); CloseLyricsReader(); web.Dispose(); site.Dispose(); };
         LayoutControls();ApplyTheme();
     }
 
@@ -860,7 +1072,19 @@ public class PlayerForm : Form {
         for(int i=0;i<count;i++)tracks.Items[i]=current.tracks[i].title+" / "+(current.tracks[i].enabled?"ON":"OFF");
         tracks.Invalidate();
         Track track=current.track;
-        if(settings.officialLyricsConsent==true)FollowLyrics(CurrentLyricsSongId());
+        Track publishedTrack=track;
+        if(settings.officialLyricsConsent==true) {
+            string songId=CurrentLyricsSongId();
+            var localTimeline=localLyrics.Find(songId);
+            bool needsOnline=settings.lyricsEnabled&&lyricsAuthorization.IsConnected&&localTimeline==null&&
+                localLyrics.HasChecked(songId)&&(track.media==null||track.media.lines==null||track.media.lines.Length==0);
+            var online=connectedLyrics.Find(needsOnline?songId:null);
+            var measured=localTimeline!=null?localTimeline.Lines:online;
+            FollowLyrics(songId);
+            if(measured!=null)publishedTrack=track.WithMedia((track.media??new TrackMedia()).WithLocalLyrics(track.id,measured,localTimeline!=null?localTimeline.Source:"suno-mcp-live"));
+            else if(needsOnline&&connectedLyrics.Status!=null)
+                publishedTrack=track.WithMedia((track.media??new TrackMedia()).WithConnectionStatus(songId,connectedLyrics.Status));
+        }
         else if(track!=null&&track.media!=null) {
             track.media.lines=new LyricLine[0];
             track.media.lyricsStatus=track.media.lyricsSource=null;
@@ -877,7 +1101,7 @@ public class PlayerForm : Form {
             title.Text=current.ready?"再生する準備ができました":"プレイリストを読み込み中"; artist.Text=current.playlistTitle??"";
             caption.Text=current!=null&&current.playlistUrl!=null&&current.playlistUrl.Contains("/album/")?"ALBUM RADIO":"PLAYLIST RADIO"; play.Text="▶ 再生"; play.Glyph="play";
         }
-        publicState=json.Serialize(new {connected=current.ready&&track!=null,track=track,playlist=current.playlistTitle,index=current.index,count=count,repeat=settings.repeat,repeatMode=settings.repeatMode,shuffle=settings.shuffle,lyricsEnabled=settings.lyricsEnabled&&settings.officialLyricsConsent==true,playbackDiagnostics=current.playbackDiagnostics});
+        publicState=json.Serialize(new {connected=current.ready&&track!=null,track=publishedTrack,playlist=current.playlistTitle,index=current.index,count=count,repeat=settings.repeat,repeatMode=settings.repeatMode,shuffle=settings.shuffle,lyricsEnabled=settings.lyricsEnabled&&settings.officialLyricsConsent==true,playbackDiagnostics=current.playbackDiagnostics});
         RefreshModeControls();
     }
     void LoadCover(string url,int version) {
@@ -995,7 +1219,28 @@ public class PlayerForm : Form {
         lyricsReader=null;
         if(reader!=null)reader.Dispose();
     }
+    async Task<McpLyricFetch> FetchConnectedLyrics(string id,CancellationToken cancel) {
+        string token=await lyricsAuthorization.GetAccessTokenAsync(cancel);
+        if(String.IsNullOrEmpty(token))return MissingLyricsGrant(cancel);
+        var result=await lyricsClient.FetchAsync(id,token,cancel);
+        if(result.Status!="unauthorized")return result;
+        cancel.ThrowIfCancellationRequested();
+        lyricsAuthorization.ClearInvalidAccessToken(token);
+        token=await lyricsAuthorization.GetAccessTokenAsync(cancel);
+        if(String.IsNullOrEmpty(token))return MissingLyricsGrant(cancel);
+        return await lyricsClient.FetchAsync(id,token,cancel);
+    }
+    McpLyricFetch MissingLyricsGrant(CancellationToken cancel) {
+        cancel.ThrowIfCancellationRequested();
+        return new McpLyricFetch(lyricsAuthorization.IsConnected?"transient":"unauthorized");
+    }
     async Task EditLyricsConsent() {
+        if(lyricsSettingsOpen||closing)return;
+        lyricsSettingsOpen=true;
+        try {await ShowLyricsConsentDialog();}
+        finally {lyricsSettingsOpen=false;}
+    }
+    async Task ShowLyricsConsentDialog() {
         using(var dialog=new Form()) {
             dialog.Text="同期歌詞の設定";
             dialog.Icon=Icon;
@@ -1003,23 +1248,43 @@ public class PlayerForm : Form {
             dialog.StartPosition=FormStartPosition.CenterParent;
             dialog.FormBorderStyle=FormBorderStyle.FixedDialog;
             dialog.MinimizeBox=dialog.MaximizeBox=dialog.ShowInTaskbar=false;
-            dialog.ClientSize=new Size(480,254);
+            dialog.ClientSize=new Size(510,310);
             dialog.BackColor=background;dialog.ForeColor=ForeColor;
             var details=new Label {
-                Text="許可すると、再生曲が変わるたびにSUNO公式の曲ページを裏で開きます。曲ページは本体の「SUNO画面」と同じブラウザープロファイルとログイン状態を使います。公式ページが受け取った同期歌詞は、CoverとOBSの正方形Coverに表示されます。\r\n\r\nアプリはログイン情報を読み取りません。許可しなくても曲の再生は使えます。「歌詞設定」でいつでも変更できます。",
-                Bounds=new Rectangle(20,18,440,148)
+                Text="再生中の曲に合わせて、歌詞をカバーとOBSに表示します。PCに用意した同期歌詞と、内蔵のSuno公式画面で読み込んだ同期歌詞を使います。\r\n\r\n「Sunoに接続して許可」を選ぶと、ブラウザーで自分のライブラリの読み取りを許可できます。歌詞表示がオンの間、時刻のない曲はSunoから取得します。",
+                Bounds=new Rectangle(20,18,470,142)
             };
             var state=new Label {
-                Text=settings.officialLyricsConsent==null?"「あとで」を選ぶと、設定は未選択のままです。":settings.officialLyricsConsent==true?"現在は許可しています。":"現在は許可していません。",
-                Bounds=new Rectangle(20,170,440,25),ForeColor=muted
+                Text=lyricsAuthorization.IsConnected?"ライブラリに接続済み。「許可しない」で接続を解除します。":settings.officialLyricsConsent==true?"現在は、ライブラリに接続せずに歌詞を表示しています。":"あとから本体の「歌詞設定」で変更できます。",
+                Bounds=new Rectangle(20,166,470,42),ForeColor=muted
             };
-            var allow=new Button{Text="許可する",DialogResult=DialogResult.Yes,Bounds=new Rectangle(228,204,104,32)};
-            var deny=new Button{Text="許可しない",DialogResult=DialogResult.No,Bounds=new Rectangle(340,204,120,32)};
-            var later=new Button{Text=settings.officialLyricsConsent==null?"あとで":"閉じる",DialogResult=DialogResult.Cancel,Bounds=new Rectangle(20,204,104,32)};
-            dialog.Controls.AddRange(new Control[]{details,state,later,allow,deny});
+            var connect=new Button{Text=lyricsAuthorization.IsConnected?"Sunoに再接続":"Sunoに接続して許可",DialogResult=DialogResult.OK,Bounds=new Rectangle(266,206,224,36)};
+            var allow=new Button{Text="接続せずに歌詞を許可",DialogResult=DialogResult.Yes,Bounds=new Rectangle(20,206,238,36)};
+            var deny=new Button{Text="許可しない",DialogResult=DialogResult.No,Bounds=new Rectangle(366,258,124,32)};
+            var later=new Button{Text=settings.officialLyricsConsent==null?"あとで":"閉じる",DialogResult=DialogResult.Cancel,Bounds=new Rectangle(20,258,104,32)};
+            dialog.Controls.AddRange(new Control[]{details,state,later,allow,deny,connect});
             dialog.CancelButton=later;dialog.ActiveControl=later;
             DialogResult decision=dialog.ShowDialog(this);
-            if(decision==DialogResult.Yes||decision==DialogResult.No)await ApplyLyricsConsent(decision==DialogResult.Yes);
+            if(decision==DialogResult.OK) {
+                await ApplyLyricsConsent(true);
+                try {
+                    if(lyricsAuthorization.IsConnected) {connectedLyrics.Clear();lyricsAuthorization.Disconnect();}
+                    bool granted=await lyricsAuthorization.ConnectAsync(windowLifetime.Token);
+                    if(closing)return;
+                    if(granted)connectedLyrics.Clear();
+                    else {
+                        string issue=lyricsAuthorization.LastConnectIssue;
+                        string message=issue=="unexpected_scope_visuals"?"Sunoが指定した読み取り権限に「visuals」を追加したため、接続を見送りました。手元の同期歌詞は引き続き使えます。":
+                            issue=="unexpected_scope"?"Sunoから要求範囲を超えた権限が返ったため、接続を見送りました。手元の同期歌詞は引き続き使えます。":
+                            "Sunoへの接続は完了していません。「歌詞設定」からやり直せます。";
+                        MessageBox.Show(this,message,"同期歌詞の設定");
+                    }
+                } catch(OperationCanceledException) {}
+                  catch(Exception) {if(!closing)MessageBox.Show(this,"Sunoに接続できませんでした。通信を確認し、「歌詞設定」からやり直してください。","同期歌詞の設定");}
+            } else if(decision==DialogResult.Yes||decision==DialogResult.No) {
+                if(lyricsAuthorization.IsConnected) {connectedLyrics.Clear();lyricsAuthorization.Disconnect();}
+                await ApplyLyricsConsent(decision==DialogResult.Yes);
+            }
         }
     }
     async Task ApplyLyricsConsent(bool allowed) {
@@ -1029,6 +1294,8 @@ public class PlayerForm : Form {
         lyricsConsentVersion++;
         if(!allowed) {
             CloseLyricsReader();
+            connectedLyrics.Clear();
+            localLyrics.Clear();
             lyricsObservation.Reset();
             lastObservedSongId=null;
         }

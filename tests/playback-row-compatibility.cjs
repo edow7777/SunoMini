@@ -4,7 +4,7 @@ const source=fs.readFileSync(path.join(__dirname,'../player-bridge.js'),'utf8');
 function harness(kind='jp-div',disabled=false,drop=false){
  const ids=['11111111-2222-3333-4444-555555555555','aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'];
  let selected=-1,clicks=0,now=0;
- const audio={paused:true,ended:false,currentTime:0,duration:120,readyState:0,networkState:0,error:null,currentSrc:'',src:'',volume:.5,play(){this.paused=false;return Promise.resolve();},pause(){this.paused=true;}};
+ const audio={paused:true,ended:false,seeking:false,playbackRate:1,currentTime:0,duration:120,readyState:0,networkState:0,error:null,currentSrc:'',src:'',volume:.5,play(){this.paused=false;return Promise.resolve();},pause(){this.paused=true;}};
  const rows=ids.map((id,i)=>{
   const trigger={getAttribute:n=>n==='aria-disabled'&&disabled?'true':null,click(){clicks++;if(drop)return;selected=i;audio.paused=false;audio.currentTime=1;audio.readyState=4;audio.networkState=1;audio.currentSrc='https://cdn1.suno.ai/synthetic-private.mp3';}};
   const link={href:'https://suno.com/song/'+id,textContent:'Synthetic private title '+i,closest:s=>s==='[role="group"]'?row:null};
@@ -47,5 +47,14 @@ test('diagnostics use strict bool and integer allowlist without text URLs IDs or
  const bools=['audioPresent','audioPaused','audioHasSource','currentIdPresent','requestedTriggerAvailable','requestedPending','lastStartTriggerFound'];
  const ints=['audioReadyState','audioNetworkState','audioErrorCode','expected','queueCount'];
  assert.deepEqual(Object.keys(d).sort(),[...bools,...ints].sort());for(const k of bools)assert.equal(typeof d[k],'boolean');for(const k of ints)assert(Number.isInteger(d[k]));assert.equal(d.audioErrorCode,3);assert(!JSON.stringify(d).includes('Synthetic'));assert(!JSON.stringify(d).includes('https'));assert(!JSON.stringify(d).includes('11111111'));
+});
+test('playback samples the audio clock and suppresses prediction on a stall, pause or seek',()=>{
+ const h=harness();h.app.state();h.app.start(0);h.advance(10000);
+ let track=h.app.state().track;assert.equal(track.position,1);assert.equal(track.positionObservedAt,10000);assert.equal(track.positionRate,1);
+ h.advance(700);track=h.app.state().track;assert.equal(track.position,1);assert.equal(track.positionRate,0);
+ h.advance(700);h.audio.currentTime=1.5;assert.equal(h.app.state().track.positionRate,1);
+ h.audio.seeking=true;h.audio.currentTime=0.5;track=h.app.state().track;assert.equal(track.position,0.5);assert.equal(track.positionRate,0);
+ h.audio.seeking=false;h.audio.readyState=2;h.audio.currentTime=0.6;assert.equal(h.app.state().track.positionRate,0);
+ h.audio.paused=true;h.audio.readyState=4;h.audio.currentTime=0.7;assert.equal(h.app.state().track.positionRate,0);
 });
 console.log(JSON.stringify({suite:'playback-row-compatibility',passed,failed:0,syntheticOnly:true}));

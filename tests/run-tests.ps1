@@ -5,6 +5,8 @@ $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
 $nativeTests = @('SharedStartupTests', 'SampleLibraryTests', 'UiCheck', 'WindowsSmokeTests', 'DockedControlsTests', 'WindowLayoutTests', 'QueueUiTests', 'LyricsResponseTests', 'LyricsObservationTests', 'LyricsConsentTests', 'DiagnosticsStateTests', 'ObsOutputTests', 'SunoTabTests', 'CoverFadeTests')
 if (-not (Test-Path -LiteralPath $compiler)) { throw '.NET Framework compiler was not found.' }
 if ($WebViewSmoke) { $nativeTests = @('LyricsWebViewSmokeTest') }
+$internalTests = @('CoverFadeTests','OfficialMcpLyricsTransportTests','SunoLyricsAuthorizationTests','ConnectedLyricsReaderTests')
+if (-not $WebViewSmoke) { $nativeTests += @('OfficialMcpLyricsTransportTests','SunoLyricsAuthorizationTests','ConnectedLyricsReaderTests') }
 if (-not $NativeOnly -and -not $WebViewSmoke) { Get-Command node -ErrorAction Stop | Out-Null }
 if (-not $OutputDirectory) {
     $OutputDirectory = Join-Path ([IO.Path]::GetTempPath()) ('SunoMini-tests-' + [Guid]::NewGuid().ToString('N'))
@@ -18,7 +20,8 @@ if (-not $NativeOnly -and -not $WebViewSmoke) { foreach ($test in @('test-queue-
     & node (Join-Path $PSScriptRoot $test) $testRoot
     if ($LASTEXITCODE -ne 0) { throw ('JavaScript regression failed: ' + $test) }
 } }
-foreach ($file in @('Player.cs','Skin.cs','CoverWindow.cs','VolumeControls.cs','OfficialLyricsReader.cs','initial-library.json','build.ps1','app.manifest','SunoMini.ico','SunoMini.exe.config','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')) {
+$sources = @('Player.cs','Skin.cs','CoverWindow.cs','VolumeControls.cs','OfficialLyricsReader.cs','OfficialMcpLyricsClient.cs','SunoLyricsAuthorization.cs','ConnectedLyricsReader.cs')
+foreach ($file in $sources + @('initial-library.json','build.ps1','app.manifest','SunoMini.ico','SunoMini.exe.config','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination $testRoot
 }
 if ($WebViewSmoke) {
@@ -34,8 +37,8 @@ Push-Location -LiteralPath $testRoot
 try {
     & (Join-Path $testRoot 'build.ps1')
     foreach ($test in $nativeTests) {
-        if ($test -eq 'CoverFadeTests') {
-            & $compiler /nologo /utf8output /target:exe /platform:x64 /main:CoverFadeTests "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:Microsoft.Web.WebView2.Core.dll /reference:Microsoft.Web.WebView2.WinForms.dll "$test.cs" Player.cs Skin.cs CoverWindow.cs VolumeControls.cs OfficialLyricsReader.cs
+        if ($test -in $internalTests) {
+            & $compiler /nologo /utf8output /target:exe /platform:x64 "/main:$test" "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:System.Net.Http.dll /reference:System.Security.dll /reference:Microsoft.Web.WebView2.Core.dll /reference:Microsoft.Web.WebView2.WinForms.dll "$test.cs" @sources
         } elseif ($WebViewSmoke) {
             & $compiler /nologo /utf8output /target:exe /platform:x64 "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:Microsoft.Web.WebView2.Core.dll /reference:Microsoft.Web.WebView2.WinForms.dll /reference:SunoMini.exe "$test.cs"
         } else {
@@ -44,7 +47,8 @@ try {
         if ($LASTEXITCODE -ne 0) { throw ('Native control test build failed: ' + $test) }
         $stdout = Join-Path $testRoot ($test + '.stdout.log')
         $stderr = Join-Path $testRoot ($test + '.stderr.log')
-        $nativeCheck = Start-Process -FilePath (Join-Path $testRoot ($test + '.exe')) -ArgumentList 'ui-qa.json' -WorkingDirectory $testRoot -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
+        $testArgument = if ($test -eq 'SunoLyricsAuthorizationTests') { 'oauth-test-data' } else { 'ui-qa.json' }
+        $nativeCheck = Start-Process -FilePath (Join-Path $testRoot ($test + '.exe')) -ArgumentList $testArgument -WorkingDirectory $testRoot -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
         $timeout = if ($WebViewSmoke) { 45000 } else { 30000 }
         if (-not $nativeCheck.WaitForExit($timeout)) { throw ('Native control test timed out: ' + $test + '. See ' + $testRoot) }
         $nativeCheck.WaitForExit()

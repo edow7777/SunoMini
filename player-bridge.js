@@ -50,6 +50,7 @@
   let error = '';
   let transition = 0;
   let lastAudio = null;
+  let audioClock = null;
   let playlistId = location.pathname;
   const documentToken = window.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36);
   let queueGeneration = 0;
@@ -251,6 +252,20 @@
     if (repeatMode === 'one' && enabled(queue[index].id)) { playIndex(index); return; }
     if (!move(1)) { managed = false; exhausted = true; }
   }, true);
+  function observeAudioClock(id, element, playing) {
+    const position = element?.currentTime;
+    const positionObservedAt = Date.now();
+    const sameAudio = audioClock?.id === id && audioClock.element === element;
+    const eligible = playing && !element.seeking && element.readyState >= 3 &&
+      Number.isFinite(position) && Number.isFinite(element.playbackRate) && element.playbackRate > 0;
+    // Short duplicate reads preserve evidence of motion. A still position across
+    // native polls stops prediction even if readyState has not indicated a stall.
+    const movedAt = eligible && (sameAudio ? position !== audioClock.position : position > 0) ? positionObservedAt :
+      eligible && sameAudio && positionObservedAt - audioClock.movedAt <= 150 ? audioClock.movedAt : 0;
+    audioClock = id && element ? {id, element, position, movedAt} : null;
+    return {position: Number.isFinite(position) ? position : 0, positionObservedAt,
+      positionRate: movedAt ? element.playbackRate : 0};
+  }
   function state(options) {
     collect();
     configure(options);
@@ -280,6 +295,8 @@
     const cover = id ? (playbarCover() || queueTrack?.cover || media?.image || '') : '';
     if (cover) preloadCover(cover);
     const pendingTrigger = requestedId ? rowButton(requestedId) : null;
+    const playing = !!element && !element.paused && !element.ended;
+    const playbackClock = observeAudioClock(id, element, playing);
     const playbackDiagnostics = {
       audioPresent: !!element, audioPaused: !element || !!element.paused,
       audioReadyState: Number.isInteger(element?.readyState) ? element.readyState : 0,
@@ -299,7 +316,7 @@
       canNext: canMove(1),
       track: id ? {id, title: clean(title?.textContent) || queueTrack?.title || '', artist: clean(bar('Artist for ')?.textContent || jpBar('artist')?.textContent) || queueTrack?.artist || '',
         cover,
-        playing: !!element && !element.paused && !element.ended, position: Number.isFinite(element?.currentTime) ? element.currentTime : 0,
+        playing, ...playbackClock,
         duration: Number.isFinite(element?.duration) ? element.duration : queueTrack?.duration || 0,
         media} : null
     };
