@@ -17,3 +17,4 @@ WebView2-LICENSE.txt text eol=lf -whitespace
 *.dll binary
 *.ico binary
 *.png binary
+*.pdf binary
