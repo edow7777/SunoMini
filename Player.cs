@@ -463,7 +463,7 @@ public class SavedSettings {
 }
 
 static class Program {
-    internal const string ReleaseVersion = "0.7.11";
+    internal const string ReleaseVersion = "0.7.12";
 
     [STAThread]
     static void Main(string[] args) {
@@ -659,7 +659,6 @@ public class PlayerForm : Form {
         SetupButton(repeat,"リピート",0,0,40,42);
         shuffle.Click+=async delegate {await SetPlaybackModes(!settings.shuffle,settings.repeatMode);};
         repeat.Click+=async delegate {await CycleRepeat();};
-        RefreshModeControls();
         onTop.Text="最前面"; onTop.BackColor=background; onTop.ForeColor=muted; Controls.Add(onTop); onTop.CheckedChanged += delegate { TopMost=onTop.Checked; };
         Controls.Add(volumeControls);BindVolumeControls(volumeControls);
         volumeSaveTimer.Tick+=delegate{volumeSaveTimer.Stop();Save();};
@@ -691,7 +690,7 @@ public class PlayerForm : Form {
         site.Controls.Add(web); web.Dock=DockStyle.Fill;
         SetupButton(playerTab,"プレイヤー",0,0,130,32);playerTab.Click+=delegate{SetMainTabVisible(false);};
         SetupButton(sunoTab,"SUNO画面",0,0,130,32);sunoTab.Click+=delegate{SetMainTabVisible(true);};
-        SetupButton(lyricsSettings,"歌詞設定",0,0,94,32);lyricsSettings.Click+=async delegate{await EditLyricsConsent();};
+        SetupButton(lyricsSettings,"",0,0,94,32);lyricsSettings.Click+=async delegate{await EditLyricsConsent();};
         // Follow the visual order when navigating with Tab.
         Control[] focusOrder={onTop,theme,minimize,close,playerTab,sunoTab,lyricsSettings,compact,playlists,libraryActions,sunoLoginAction,seek,shuffle,previous,play,stop,next,repeat,volumeControls,coverActions,copyObs,tracks};
         for(int i=0;i<focusOrder.Length;i++)focusOrder[i].TabIndex=i;
@@ -777,7 +776,27 @@ public class PlayerForm : Form {
     }
     Task CycleRepeat() {return SetPlaybackModes(settings.shuffle,settings.repeatMode=="off"?"all":settings.repeatMode=="all"?"one":"off");}
     void ToggleLyrics() {settings.lyricsEnabled=!settings.lyricsEnabled;settingsVersion++;Save();if(current!=null)Render();else RefreshModeControls();}
+    void RefreshLyricsSettingsButton() {
+        string label,detail;
+        if(settings.officialLyricsConsent==null) {
+            label="歌詞設定";detail="歌詞の利用を設定できます。";
+        } else if(settings.officialLyricsConsent==false) {
+            label="歌詞不使用";detail="歌詞の利用を許可していません。";
+        } else if(lyricsAuthorization.IsConnected) {
+            label="設定済み";detail="歌詞の利用を許可しています。Sunoライブラリの接続も設定済みです。";
+        } else if(lyricsAuthorization.HasStoredGrant) {
+            label="要再接続";detail="歌詞の利用は許可済みです。Sunoライブラリの接続を更新してください。";
+        } else {
+            label="許可済み";detail="歌詞の利用を許可しています。Sunoライブラリは未接続です。";
+        }
+        if(lyricsSettings.Text==label&&lyricsSettings.AccessibleDescription==detail)return;
+        lyricsSettings.Text=label;
+        lyricsSettings.AccessibleName=label=="歌詞設定"?label:"歌詞設定（"+label+"）";
+        lyricsSettings.AccessibleDescription=detail;
+        tips.SetToolTip(lyricsSettings,detail+" クリックで歌詞設定を開きます。");
+    }
     void RefreshModeControls() {
+        RefreshLyricsSettingsButton();
         stop.Enabled=current!=null&&current.ready;
         string mode=settings.repeatMode=="one"?"1曲リピート":settings.repeatMode=="all"?"全曲リピート":"リピートオフ";
         shuffle.Active=settings.shuffle;shuffle.ForeColor=settings.shuffle?mint:muted;
@@ -1363,7 +1382,10 @@ public class PlayerForm : Form {
         if(lyricsSettingsOpen||closing)return;
         lyricsSettingsOpen=true;
         try {await ShowLyricsConsentDialog();}
-        finally {lyricsSettingsOpen=false;}
+        finally {
+            lyricsSettingsOpen=false;
+            if(!closing)RefreshLyricsSettingsButton();
+        }
     }
     async Task RequestLyricsDisplayToggle() {
         if(closing)return;
