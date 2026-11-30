@@ -13,7 +13,7 @@ using Microsoft.Web.WebView2.WinForms;
 sealed class OfflineLyricsPlayer : PlayerForm {
     public Action StartFixture;
 
-    public OfflineLyricsPlayer() : base(new string[0]) {
+    public OfflineLyricsPlayer() : base(new string[0],0) {
         ShowInTaskbar = false;
         StartPosition = FormStartPosition.Manual;
         Location = new Point(-20000, -20000);
@@ -22,6 +22,10 @@ sealed class OfflineLyricsPlayer : PlayerForm {
 
     protected override void OnShown(EventArgs e) {
         BeginInvoke(StartFixture);
+    }
+
+    public void StartNormally() {
+        base.OnShown(EventArgs.Empty);
     }
 }
 
@@ -36,6 +40,7 @@ static class LyricsWebViewSmokeTest {
     const string Line = "Offline timing fixture";
     const string LocalLine = "Local timing fixture";
     const string FallbackLine = "Fallback timing fixture";
+    const string PublicLine = "Public lyric shown in the official panel";
     const double Start = 1.25;
     const double End = 4.5;
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
@@ -75,7 +80,8 @@ static class LyricsWebViewSmokeTest {
     }
 
     static async Task Run(OfflineLyricsPlayer form) {
-        await (Task)Call(form, "ApplyLyricsConsent", false);
+        var settings = Get<SavedSettings>(form, "settings");
+        Check(settings.officialLyricsConsent == null, "The test requires an undecided, fresh player.");
         var browser = Get<WebView2>(form, "web");
         int servedLyrics = 0;
         var fixtureBody = Json.Serialize(new {
@@ -108,19 +114,46 @@ static class LyricsWebViewSmokeTest {
             };
         };
 
-        await (Task)Call(form, "Initialize");
+        bool showedModal = false;
+        using (var promptGuard = new Timer {Interval = 20}) {
+            promptGuard.Tick += delegate {
+                Form unexpected = null;
+                foreach (Form window in Application.OpenForms) {
+                    if (window != form && window.Modal) {
+                        unexpected = window;
+                        break;
+                    }
+                }
+                if (unexpected != null) {
+                    showedModal = true;
+                    unexpected.Close();
+                }
+            };
+            promptGuard.Start();
+            form.StartNormally();
+            await WaitFor(() => {
+                var current = Get<Snapshot>(form, "current");
+                return current != null && current.ready && current.track != null &&
+                    current.track.id == SongId && current.track.title == Title;
+            }, "The offline fixture track did not become current after normal startup.");
+        }
+        Check(!showedModal && settings.officialLyricsConsent == null,
+            "Normal startup must load the playlist without asking for or granting lyrics consent.");
+        Console.WriteLine("PASS fresh normal startup loads a playlist with lyrics consent still undecided.");
         // The application observer is attached to the primary control. Keep it as the sole browser.
         typeof(PlayerForm).GetField("playbackEnvironment", Private).SetValue(form, null);
-        await WaitFor(() => {
-            var current = Get<Snapshot>(form, "current");
-            return current != null && current.ready && current.track != null &&
-                current.track.id == SongId && current.track.title == Title;
-        }, "The offline fixture track did not become current.");
 
         await (Task)Call(form, "ApplyLyricsConsent", true);
         Check(Get<object>(form, "lyricsReader") == null, "The fixture must use only the intercepted primary browser.");
+        var pollTimer=Get<Timer>(form,"timer");
+        pollTimer.Stop();
+        typeof(PlayerForm).GetField("current",Private).SetValue(form,null);
         await browser.CoreWebView2.ExecuteScriptAsync("void fetch(" + Json.Serialize(LyricsPath) +
             ", {credentials: 'omit'}).then(response => response.json())");
+        try {
+            await WaitFor(() => Json.Serialize(Get<LyricsObservationLog>(form,"lyricsObservation").Snapshot(SongId))
+                .Contains("Accepted"), "Early response was lost while the native poll had no active song.");
+        } finally {pollTimer.Start();}
 
         string published = null;
         try {
@@ -168,7 +201,15 @@ static class LyricsWebViewSmokeTest {
                 string body = "", contentType = "text/plain", reason = "Fixture refused";
                 int status = 403;
                 if (e.Request.Method == "GET" && e.Request.Uri == songUrl) {
-                    body = "<!doctype html><meta charset='utf-8'><title>Offline song page</title>";
+                    var clip = new {id=id,is_public=true,metadata=new {prompt="Do not show the raw prompt",has_vocal=true}};
+                    string frame = "0:" + Json.Serialize(clip);
+                    body = "<!doctype html><meta charset='utf-8'><title>Offline song page</title>" +
+                        "<link rel='canonical' href='" + songUrl + "'><button>Log in</button>" +
+                        "<div role='tablist'><button role='tab' aria-selected='true'>Lyrics</button></div>" +
+                        "<div><div><section><div hidden>Do not show the editor</div>" +
+                        "<p class='whitespace-pre-wrap'>" + PublicLine + "</p></section></div></div>" +
+                        "<script>self.__next_f=[];</script>" +
+                        "<script>self.__next_f.push(" + Json.Serialize(new object[] {1,frame}) + ");</script>";
                     contentType = "text/html";
                     reason = "OK";
                     status = 200;
@@ -231,6 +272,13 @@ static class LyricsWebViewSmokeTest {
         var songUrl = new Uri("https://suno.com/song/" + SongId);
         await WaitFor(() => fallback.Source == songUrl && fallback.CoreWebView2 != null &&
             fallback.CoreWebView2.DocumentTitle == "Offline song page", "The hidden WebView did not reach its offline song page.");
+        await WaitFor(() => {
+            Call(form, "Render");
+            return Get<string>(form, "publicState").Contains(PublicLine);
+        }, "The hidden guest WebView did not publish the official visible Lyrics text.");
+        var untimed = Get<string>(form, "publicState");
+        Check(!untimed.Contains("Do not show the raw prompt") && !untimed.Contains("Do not show the editor") &&
+            reader.PublicLyricsFor(NextSongId) == null, "The public text escaped the selected visible panel or song.");
         await fallback.CoreWebView2.ExecuteScriptAsync("void fetch(" + Json.Serialize(LyricsPath) +
             ", {credentials: 'omit'}).then(response => response.json())");
         try {
@@ -242,8 +290,9 @@ static class LyricsWebViewSmokeTest {
         }
         await (Task)Call(form, "Poll");
         var published = Get<string>(form, "publicState");
-        Check(published.Contains(FallbackLine) && !published.Contains("Stale timing"),
-            "The active song's fallback timings were absent from playback state.");
+        Check(published.Contains(FallbackLine) && !published.Contains("Stale timing") &&
+            !published.Contains(PublicLine) && reader.PublicLyricsFor(SongId) == null,
+            "The active song's fallback timings did not replace the untimed text in playback state.");
         Check(ReaderField<WebView2>(reader, "view") == null && fallback.IsDisposed,
             "The fallback stayed open after its timings reached the main page.");
         var activeTrack = Get<Snapshot>(form, "current").track;
@@ -257,7 +306,7 @@ static class LyricsWebViewSmokeTest {
         page.Opacity = 0;
         page.StartPosition = FormStartPosition.Manual;
         page.Location = form.Location;
-        await (Task)Call(form, "ShowOfficialLyrics");
+        Call(form, "ShowOfficialLyrics");
         var manual = ReaderField<WebView2>(reader, "view");
         Check(page.Visible && manual != null, "Manual opening failed while fallback was suppressed.");
         ServeOfflineSong(manual, SongId, false);

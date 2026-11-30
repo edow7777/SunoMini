@@ -62,6 +62,65 @@ static class LyricsConsentTests {
         throw new Exception("Timed out waiting for lyrics source: " + source);
     }
 
+    static void ChooseLyricsDisplay(CheckBox toggle, DialogResult choice) {
+        Form prompt = null;
+        using (var timer = new System.Windows.Forms.Timer {Interval = 20}) {
+            timer.Tick += delegate {
+                foreach (Form window in Application.OpenForms) {
+                    if (window.Text == "歌詞を表示") {
+                        prompt = window;
+                        break;
+                    }
+                }
+                if (prompt == null) return;
+                foreach (Control control in prompt.Controls) {
+                    var button = control as Button;
+                    if (button != null && button.DialogResult == choice) {
+                        button.PerformClick();
+                        return;
+                    }
+                }
+                prompt.Close();
+            };
+            timer.Start();
+            toggle.Checked = true;
+        }
+        Check(prompt != null && prompt.IsDisposed, "the first display toggle opens the basic lyrics consent dialog");
+    }
+
+    static void CheckCoverOptIn(LyricsConsentPlayer form, string directory, SavedSettings settings) {
+        Set(form, "settings", settings);
+        settings.lyricsEnabled = false;
+        form.Show();
+        Call(form, "EnsureCoverWindow");
+        var cover = (CoverWindow)Get(form, "coverWindow");
+        cover.Show(form);
+        try {
+            var fields = typeof(CoverWindow);
+            var toggle = (CheckBox)fields.GetField("lyrics", PrivateInstance).GetValue(cover);
+            var official = (Button)fields.GetField("suno", PrivateInstance).GetValue(cover);
+            Check(toggle.Enabled && !toggle.Checked && !official.Enabled, "fresh lyrics controls show OFF and wait for an explicit opt-in");
+            ChooseLyricsDisplay(toggle, DialogResult.Cancel);
+            Check(!toggle.Checked && Load(form, directory).officialLyricsConsent == null, "later leaves the cover OFF and consent undecided");
+            ChooseLyricsDisplay(toggle, DialogResult.Yes);
+            var enabled = Load(form, directory);
+            Check(toggle.Checked && enabled.lyricsEnabled && enabled.officialLyricsConsent == true,
+                "one confirmation saves consent and turns the existing OFF display preference ON");
+            var authorization = Get(form, "lyricsAuthorization");
+            Check(!(bool)authorization.GetType().GetProperty("IsConnected", PrivateInstance).GetValue(authorization, null),
+                "basic opt-in works without linking a Suno library");
+            toggle.Checked = false;
+            Check(!Load(form, directory).lyricsEnabled, "subsequent OFF persists without another consent dialog");
+            toggle.Checked = true;
+            Check(toggle.Checked && Load(form, directory).lyricsEnabled, "subsequent ON works without another consent dialog");
+            Apply(form, false);
+            Check(!toggle.Enabled && !toggle.Checked && !official.Enabled, "explicit refusal keeps both cover lyrics actions unavailable");
+            Check(!((bool)Get(form, "sunoTabSelected")), "lyrics preferences leave the main player tab selected");
+        } finally {
+            cover.Dispose();
+        }
+    }
+
     [STAThread]
     static int Main() {
         try {
@@ -74,6 +133,7 @@ static class LyricsConsentTests {
                 File.WriteAllText(Path.Combine(directory, "playlists.json"), "{\"playlists\":[],\"lyricsEnabled\":true}");
                 var legacy = Load(form, directory);
                 Check(legacy.officialLyricsConsent == null && legacy.lyricsEnabled, "legacy display preference does not grant access");
+                CheckCoverOptIn(form, directory, Load(form, directory));
                 Set(form, "settings", legacy);
 
                 Apply(form, false);

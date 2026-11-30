@@ -11,7 +11,7 @@
   }
   const localCover = window.location?.hash === '#player';
   let video = $('motion');
-  let track = null, lastGood = 0, image = '', motion = '', lyricsEnabled = true;
+  let track = null, lastGood = 0, image = '', motion = '', lyricsEnabled = false;
   let connectionStatus = 'waiting', displayError = false, pollPending = false, pollTimer;
   const outgoing = $('outgoing-art'), fadeDuration = 600;
   let artGeneration = 0, artFade = null, artWaiting = false, artTimeout, artTransitions = 0;
@@ -183,8 +183,16 @@
   }, 500);
   const progressInterval = 250;
   let timelineTimer, timelineDue = Infinity, nextProgressAt = 0, displayedPosition, displayedWidth;
+  function renderPublicLyrics(text) {
+    if ($('public-lyrics-text').textContent !== text) {
+      setText('public-lyrics-text', text);
+      $('public-lyrics-scroll').scrollTop = 0;
+    }
+    setHidden('public-lyrics', !text);
+  }
   function clearLyrics() {
     for (const id of ['previous', 'current', 'next', 'message']) setText(id, '');
+    renderPublicLyrics('');
   }
   function stopTimeline() {
     clearTimeout(timelineTimer);
@@ -224,12 +232,13 @@
       const state = await response.json();
       if(!state || typeof state !== 'object' || typeof state.connected !== 'boolean')throw Error('state');
       failure = 'display';
-      lyricsEnabled = state.lyricsEnabled !== false;
+      lyricsEnabled = state.lyricsEnabled === true;
       setHidden('lyrics', !lyricsEnabled);
+      if (!lyricsEnabled) clearLyrics();
       if (state.connected && state.track) {
         const previous = track;
         track = state.track; lastGood = performance.now(); setHidden('card', false);
-        if (previous?.id !== track.id && !lyricsEnabled) clearLyrics();
+        if (previous?.id !== track.id) $('public-lyrics-scroll').scrollTop = 0;
         setText('title', track.title || '');
         setText('artist', track.artist || '');
         setText('state', track.playing ? 'NOW PLAYING' : 'PAUSED');
@@ -262,6 +271,8 @@
   function renderLyrics(position) {
     const media = track.media?.id === track.id ? track.media : null;
     const lines = media?.lines || [];
+    const publicLyrics = !lines.length && typeof media?.publicLyrics === 'string' ? media.publicLyrics : '';
+    renderPublicLyrics(publicLyrics);
     const {index} = SunoLyricsTimeline.at(lines, position);
     const text = lines[index]?.text || '';
     const blankCue = media?.lyricsSource === 'local-lrc' && index >= 0 && text === '';
@@ -270,7 +281,7 @@
     setText('current', text);
     const instrumentalAt = index >= 0 && media.lyricsSource !== 'local-lrc' ? Number(lines[index].end) + 3 : Infinity;
     const status = media?.lyricsStatus || 'waiting';
-    const message = lines.length ? (index < 0 ? 'INTRO' : position > instrumentalAt ? 'INSTRUMENTAL' : '') :
+    const message = publicLyrics ? '' : lines.length ? (index < 0 ? 'INTRO' : position > instrumentalAt ? 'INSTRUMENTAL' : '') :
       localCover ? lyricsMessages[status] || '同期歌詞の取得状態を確認してください' : '';
     setText('message', message);
     return Math.min(lines[index + 1]?.start ?? Infinity, position <= instrumentalAt ? instrumentalAt + .001 : Infinity);

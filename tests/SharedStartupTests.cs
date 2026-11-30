@@ -22,6 +22,16 @@ static class SharedStartupTests {
             using(var image=new Bitmap(form.Width,form.Height)){form.DrawToBitmap(image,form.ClientRectangle);image.Save(Path.Combine(root,"shared-startup.png"));}
             Console.WriteLine("PASS extracted app constructs and renders the two sample registrations without network/auth initialization");
         }
-        Console.WriteLine("Shared startup: 3 PASS");return 0;
+        string profile=Directory.CreateDirectory(Path.Combine(root,"existing-profile")).FullName;
+        string profileSettings=Path.Combine(profile,"playlists.json");
+        File.WriteAllText(profileSettings,"{\"lyricsEnabled\":true,\"officialLyricsConsent\":true,\"playlists\":[{\"Name\":\"Existing list\",\"Url\":\"https://suno.com/album/ca996aaf-d397-4a36-b7f3-3b333ef51fc0\"}]}");
+        var original=File.ReadAllText(profileSettings);
+        using(var form=new PlayerForm(new[]{"--profile",profile})) {
+            var settings=(SavedSettings)typeof(PlayerForm).GetField("settings",BindingFlags.Instance|BindingFlags.NonPublic).GetValue(form);
+            if(settings.officialLyricsConsent!=true||settings.playlists.Count!=1||settings.playlists[0].Name!="Existing list")
+                throw new Exception("Explicit profile must preserve the user's opt-in and registered library");
+        }
+        if(File.ReadAllText(profileSettings)!=original)throw new Exception("Selecting a profile unexpectedly changed its settings");
+        Console.WriteLine("Shared startup: 4 PASS");return 0;
     }catch(Exception e){Console.Error.WriteLine(e);return 1;}}
 }

@@ -161,6 +161,15 @@ public sealed class CoverWindow : Form {
         repeat.AccessibleName=mode=="one"?"1曲リピート":mode=="all"?"全曲リピート":"リピートオフ";tips.SetToolTip(repeat,repeat.AccessibleName+"（クリック: オフ → 全曲 → 1曲）");repeat.Invalidate();
         updating=true;try{lyrics.Checked=showLyrics;lyrics.Text=showLyrics?"歌詞 ON":"歌詞 OFF";}finally{updating=false;}
     }
+    public void UpdateLyricsAvailability(bool? allowed,bool hasCurrentSong) {
+        lyrics.Enabled=allowed!=false;
+        suno.Enabled=allowed==true&&hasCurrentSong;
+        string lyricsHint=allowed==false?"本体の「歌詞設定」で歌詞の利用を許可できます":"歌詞の表示をオン・オフ";
+        if(lyrics.AccessibleName!=lyricsHint) {
+            lyrics.AccessibleName=lyricsHint;
+            tips.SetToolTip(lyrics,lyricsHint);
+        }
+    }
     public Task Initialize() {if(initialization==null||initialization.IsFaulted||initialization.IsCanceled)initialization=InitializeCore();return initialization;}
     async Task InitializeCore() {
         var options=new CoreWebView2EnvironmentOptions();options.AdditionalBrowserArguments="--autoplay-policy=no-user-gesture-required";

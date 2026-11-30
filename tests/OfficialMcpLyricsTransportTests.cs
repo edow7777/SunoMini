@@ -307,6 +307,15 @@ public static class OfficialMcpLyricsTransportTests {
         State(Fetch(wrongId),"error","Tool requiring other arguments is unsupported");
         Check(wrongId.Calls==3,"Unmatched schemas never invoke a tool");
 
+        object nestedSchema=new {type="string"};
+        for(int level=0;level<8;level++)
+            nestedSchema=new {type="object",properties=new {child=nestedSchema}};
+        var unrelated=new {name="unrelated-deep-schema",inputSchema=nestedSchema};
+        var deepCatalog=Scripted(Init(),Initialized(),List(2,unrelated,Tool("audio-lyrics-alignment")),
+            Response(Envelope(CallId,TextToolResult(Payload(Id,"complete",ValidWords())))));
+        State(Fetch(deepCatalog),"complete","An unrelated deeply nested schema does not abort alignment discovery");
+        Check(deepCatalog.Calls==4,"Deep catalog still invokes the single advertised alignment tool");
+
         Func<int,HttpResponseMessage> repeating=id=>Response(Envelope(id,new {tools=new[]{Tool("unrelated")},nextCursor="never-ends"}));
         var loop=Scripted(Init(),Initialized(),repeating(2),repeating(3));
         State(Fetch(loop),"error","Repeated pagination cursor fails closed");

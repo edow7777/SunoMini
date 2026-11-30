@@ -73,7 +73,7 @@ internal sealed class OfficialMcpLyricsClient {
                 if(initialized.Problem!=null)return new McpLyricFetch(initialized.Problem);
                 string tool=alignmentTool;
                 if(tool==null) {
-                    var discovery=await DiscoverAlignmentTool(json,accessToken,version,initialize.Session,token).ConfigureAwait(false);
+                    var discovery=await DiscoverAlignmentTool(accessToken,version,initialize.Session,token).ConfigureAwait(false);
                     if(discovery.Problem!=null)return new McpLyricFetch(discovery.Problem);
                     token.ThrowIfCancellationRequested();
                     alignmentTool=tool=discovery.Name;
@@ -104,8 +104,10 @@ internal sealed class OfficialMcpLyricsClient {
         internal string Name,Problem;
     }
 
-    async Task<ToolDiscovery> DiscoverAlignmentTool(JavaScriptSerializer json,string accessToken,
+    async Task<ToolDiscovery> DiscoverAlignmentTool(string accessToken,
         string version,string session,CancellationToken cancellation) {
+        // The full tool catalog includes other tools with deeply nested JSON schemas.
+        var json=new JavaScriptSerializer { MaxJsonLength=ResponseLimit,RecursionLimit=32 };
         string cursor=null,found=null;
         var visited=new HashSet<string>(StringComparer.Ordinal);
         for(int page=0;page<8;page++) {

@@ -18,7 +18,13 @@
     <div class="shade"></div>
     <header><span class="logo"><i></i>SUNO MINI</span><span id="state">NOW PLAYING</span></header>
     <div class="content">
-      <div id="lyrics" class="lyrics" aria-live="off"><p id="previous"></p><p id="current"></p><p id="next"></p><span id="message"></span></div>
+      <div id="lyrics" class="lyrics" aria-live="off">
+        <p id="previous"></p><p id="current"></p><p id="next"></p><span id="message"></span>
+        <section id="public-lyrics" class="public-lyrics" aria-labelledby="public-lyrics-label" hidden>
+          <h2 id="public-lyrics-label">歌詞（同期なし）</h2>
+          <div id="public-lyrics-scroll" tabindex="0" aria-labelledby="public-lyrics-label"><p id="public-lyrics-text"></p></div>
+        </section>
+      </div>
       <div class="details"><p id="artist"></p><h1 id="title"></h1></div>
       <footer><div class="timeline"><div id="progress"></div></div><div class="clock"><span id="time"></span><span id="queue"></span><span id="duration"></span></div></footer>
     </div>

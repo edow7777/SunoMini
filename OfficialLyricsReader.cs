@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.Threading.Tasks;
+using System.Web.Script.Serialization;
 using System.Windows.Forms;
 using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
@@ -24,8 +25,67 @@ public sealed class OfficialLyricsReader : IDisposable {
     readonly HashSet<CoreWebView2WebResourceResponseReceivedEventArgs> delivering =
         new HashSet<CoreWebView2WebResourceResponseReceivedEventArgs>();
     WebView2 view;
-    string target;
-    bool disposed,loadInBackground,loadFailed;
+    string target,publicLyrics;
+    int publicLyricsGeneration;
+    Task publicLyricsRead;
+    bool disposed,loadInBackground,loadFailed,documentReady;
+
+    internal const string PublicLyricsScript=@"((id) => {
+    if (location.origin !== 'https://suno.com' || location.pathname !== '/song/' + id ||
+        document.querySelector('link[rel=canonical]')?.href !== location.origin + location.pathname) return null;
+
+    function visible(node) {
+        for (; node; node = node.parentElement) {
+            const style = getComputedStyle(node);
+            if (node.hidden || node.getAttribute('aria-hidden') === 'true' ||
+                style.display === 'none' || style.opacity === '0' ||
+                ['hidden', 'collapse'].includes(style.visibility)) return false;
+        }
+        return true;
+    }
+    // A shared WebView may be signed in. Only accept explicitly guest-visible text.
+    const guest = [...document.querySelectorAll('button')].some(button =>
+        /^(?:log in|sign in|ログイン|サインイン)$/i.test(button.textContent.trim()) && visible(button));
+    if (!guest) return null;
+
+    const tabs = [...document.querySelectorAll('button[role=tab][aria-selected=true]')]
+        .filter(tab => ['Lyrics', '歌詞'].includes(tab.textContent.trim()) && visible(tab));
+    if (tabs.length !== 1) return null;
+    const panel = tabs[0].closest('[role=tablist]')?.nextElementSibling?.firstElementChild;
+    if (!panel || !visible(panel)) return null;
+    const fields = [...panel.querySelectorAll('section p.whitespace-pre-wrap')].filter(node =>
+        visible(node) && !node.closest('[contenteditable]:not([contenteditable=false])'));
+    if (fields.length !== 1) return null;
+    const lyrics = fields[0].innerText.replace(/\r\n?/g, '\n').trim();
+    if (!lyrics || lyrics.length > 20000 || !lyrics.split('\n').some(line =>
+        line.replace(/^\s*(?:\[[^\]\n]+\]\s*)+/, '').trim())) return '';
+
+    // Read the publication flag only. The lyric text always comes from the visible panel.
+    const flags = [];
+    function findClip(value, depth = 0) {
+        if (!value || typeof value !== 'object' || depth > 30) return;
+        if (value.id === id && value.metadata && typeof value.is_public === 'boolean') {
+            flags.push(value.is_public && value.metadata.make_instrumental !== true);
+        }
+        for (const child of Object.values(value)) findClip(child, depth + 1);
+    }
+    let frames = '';
+    for (const element of document.scripts) {
+        const match = element.textContent.match(/^self\.__next_f\.push\((\[.*\])\);?$/s);
+        if (!match) continue;
+        try {
+            const frame = JSON.parse(match[1]);
+            if (frame[0] === 1 && typeof frame[1] === 'string') frames += frame[1];
+        } catch {}
+        if (frames.length > 10000000) return '';
+    }
+    for (const line of frames.split('\n')) {
+        if (!line.includes(id) || !line.includes('is_public')) continue;
+        try { findClip(JSON.parse(line.slice(line.indexOf(':') + 1))); } catch {}
+    }
+    if (!flags.length) return null;
+    return flags.every(Boolean) ? lyrics : '';
+})";
 
     public OfficialLyricsReader(CoreWebView2Environment environment,Func<string,CoreWebView2WebResourceResponseReceivedEventArgs,Task> onLyricsResponse) {
         if(environment==null)throw new ArgumentNullException("environment");
@@ -54,6 +114,7 @@ public sealed class OfficialLyricsReader : IDisposable {
             target=id;
             ResetView();
         }
+        if(loadInBackground&&!background)ClearPublicLyrics();
         loadInBackground=background;
         UpdateView();
     }
@@ -61,7 +122,43 @@ public sealed class OfficialLyricsReader : IDisposable {
     void UpdateView() {
         if(target!=null&&(loadInBackground||page.Visible)) {
             if(view==null&&!loadFailed)OpenView(target);
+            else TryReadPublicLyrics();
         } else if(view!=null||loadFailed)ResetView();
+    }
+
+    public string PublicLyricsFor(string canonicalSongId) {
+        return !disposed&&loadInBackground&&canonicalSongId!=null&&target==canonicalSongId?publicLyrics:null;
+    }
+
+    void ClearPublicLyrics() {
+        publicLyricsGeneration++;
+        publicLyricsRead=null;
+        publicLyrics=null;
+    }
+
+    void TryReadPublicLyrics() {
+        if(!loadInBackground||!documentReady||publicLyricsRead!=null||view==null)return;
+        publicLyricsRead=ReadPublicLyrics(view,target,publicLyricsGeneration);
+    }
+
+    async Task ReadPublicLyrics(WebView2 owner,string id,int generation) {
+        var serializer=new JavaScriptSerializer();
+        string script=PublicLyricsScript+"("+serializer.Serialize(id)+")";
+        Func<bool> isCurrent=()=>!disposed&&loadInBackground&&owner==view&&documentReady&&id==target&&generation==publicLyricsGeneration;
+        try {
+            // Give the site's account controls time to settle before accepting guest text.
+            await Task.Delay(1000);
+            for(int attempt=0;attempt<12&&isCurrent();attempt++) {
+                string result=await owner.CoreWebView2.ExecuteScriptAsync(script);
+                if(!isCurrent())return;
+                if(result!="null") {
+                    string words=serializer.Deserialize<string>(result);
+                    if(!String.IsNullOrWhiteSpace(words)&&words.Length<=20000)publicLyrics=words;
+                    return;
+                }
+                await Task.Delay(500);
+            }
+        } catch(Exception) {System.Diagnostics.Trace.WriteLine("Suno could not read the public Lyrics panel.");}
     }
 
     void ResetView() {
@@ -71,6 +168,8 @@ public sealed class OfficialLyricsReader : IDisposable {
     }
 
     void CloseView() {
+        documentReady=false;
+        ClearPublicLyrics();
         delivering.Clear();
         WebView2 old=view;
         view=null;
@@ -100,11 +199,20 @@ public sealed class OfficialLyricsReader : IDisposable {
             ulong? songNavigation=null;
             core.NavigationStarting+=delegate(object sender,CoreWebView2NavigationStartingEventArgs e) {
                 if(!String.Equals(e.Uri,url,StringComparison.Ordinal))e.Cancel=true;
-                else songNavigation=e.NavigationId;
+                else {
+                    songNavigation=e.NavigationId;
+                    documentReady=false;
+                    ClearPublicLyrics();
+                }
             };
             core.NavigationCompleted+=delegate(object sender,CoreWebView2NavigationCompletedEventArgs e) {
                 ulong failedNavigation=e.NavigationId;
-                if(songNavigation!=failedNavigation||(e.IsSuccess&&e.HttpStatusCode<400)||disposed||view!=reader)return;
+                if(songNavigation!=failedNavigation||disposed||view!=reader)return;
+                if(e.IsSuccess&&e.HttpStatusCode<400) {
+                    documentReady=true;
+                    TryReadPublicLyrics();
+                    return;
+                }
                 page.BeginInvoke(new Action(delegate {
                     if(songNavigation==failedNavigation)ShowLoadError(reader);
                 }));

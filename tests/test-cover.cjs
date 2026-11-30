@@ -73,6 +73,40 @@ if(require.main===module)(async()=>{
     checks.push(hash ? 'player cover shows waiting and error hints and then timed lyrics' :
       'OBS cover keeps art and title during silent lyric wait and renders incoming timed lyrics');
   }
+  for (const hash of ['', '#player']) {
+    const fallback = await harness(hash);
+    const {track} = fallback.state;
+    const media = track.media;
+    const words = 'First line\n\nSecond line';
+    Object.assign(media, {lines: [], lyricsStatus: 'unavailable', publicLyrics: words});
+    await fallback.poll();
+    assert.equal(fallback.elements['public-lyrics'].hidden, false);
+    assert.equal(fallback.elements['public-lyrics-text'].textContent, words);
+    assert.equal(fallback.elements.current.textContent, '');
+    assert.equal(fallback.elements.message.textContent, '');
+    fallback.elements['public-lyrics-scroll'].scrollTop = 30;
+    await fallback.poll();
+    assert.equal(fallback.elements['public-lyrics-scroll'].scrollTop, 30);
+    media.lines = [{text: 'Timed line', start: 3, end: 9}];
+    await fallback.poll();
+    assert.equal(fallback.elements['public-lyrics'].hidden, true);
+    assert.equal(fallback.elements.message.textContent, 'INTRO');
+    media.lines = [{text: '', start: 0, end: null}];
+    media.lyricsSource = 'local-lrc';
+    await fallback.poll();
+    assert.equal(fallback.elements['public-lyrics'].hidden, true);
+    assert.equal(fallback.elements.current.textContent, '');
+    media.lines = [];
+    fallback.state.lyricsEnabled = false;
+    await fallback.poll();
+    assert.equal(fallback.elements['public-lyrics'].hidden, true);
+    assert.equal(fallback.elements['public-lyrics-text'].textContent, '');
+    fallback.state.lyricsEnabled = true;
+    track.id = 'another-song';
+    await fallback.poll();
+    assert.equal(fallback.elements['public-lyrics'].hidden, true);
+    checks.push((hash ? 'desktop' : 'OBS') + ' shows only the current permitted public text and gives timed cues priority');
+  }
   const synced=await harness();
   Object.assign(synced.state.track,{position:9.8,positionObservedAt:10000,positionRate:1});
   synced.state.track.media.lines=[{text:'Earlier',start:8,end:10},{text:'Next',start:10,end:11}];

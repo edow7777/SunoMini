@@ -406,5 +406,8 @@
         media} : null
     };
   }
-  window.SunoMini = {state, start, pause, resume, toggle, stop, move, seek, setVolume, configure, setTrackEnabled, toggleTrackEnabled};
+  function expectsLyrics(id) {
+    return validId(id) && [currentId(), requestedId].some(active => active && active.toLowerCase() === id.toLowerCase());
+  }
+  window.SunoMini = {state, start, pause, resume, toggle, stop, move, seek, setVolume, configure, setTrackEnabled, toggleTrackEnabled, expectsLyrics};
 })();
