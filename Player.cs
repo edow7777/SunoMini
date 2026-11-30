@@ -463,7 +463,7 @@ public class SavedSettings {
 }
 
 static class Program {
-    internal const string ReleaseVersion = "0.7.12";
+    internal const string ReleaseVersion = "0.7.13";
 
     [STAThread]
     static void Main(string[] args) {
@@ -881,7 +881,16 @@ public class PlayerForm : Form {
             if(!compactMode)using(Pen line=new Pen(Skin.Edge))g.DrawLine(line,SideInset,tracks.Top-5,PlayerWidth-SideInset,tracks.Top-5);
         }
         Skin.Glyph(g,"brand",new Rectangle(SideInset,9,25,28),mint);
-        using(Font brand=new Font("Segoe UI",11,FontStyle.Bold))TextRenderer.DrawText(g,"SUNO MINI",brand,new Rectangle(48,8,180,30),ForeColor,TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine);
+        const string caption="SUNO MINI v"+Program.ReleaseVersion;
+        var header=new Rectangle(48,8,Math.Max(1,onTop.Left-48-8),30);
+        const TextFormatFlags flags=TextFormatFlags.VerticalCenter|TextFormatFlags.SingleLine|TextFormatFlags.NoPrefix;
+        using(var brand=new Font("Segoe UI",11,FontStyle.Bold)) {
+            Size size=TextRenderer.MeasureText(g,caption,brand,Size.Empty,flags);
+            float scale=Math.Min((float)header.Width/size.Width,(float)header.Height/size.Height);
+            if(scale>=1)TextRenderer.DrawText(g,caption,brand,header,ForeColor,flags);
+            else using(var fitted=new Font(brand.FontFamily,brand.Size*scale,brand.Style))
+                TextRenderer.DrawText(g,caption,fitted,header,ForeColor,flags);
+        }
     }
     protected override void WndProc(ref Message m) {
         base.WndProc(ref m);
