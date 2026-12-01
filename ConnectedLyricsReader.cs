@@ -7,14 +7,20 @@ using System.Threading.Tasks;
 // Called on the form's UI thread. One track owns the active request. A late
 // reply cannot publish after a seek to another song, disconnect, or opt-out.
 internal sealed class ConnectedLyricsReader {
+    sealed class Result {
+        internal readonly LyricLine[] Lines;
+        internal readonly int Revision;
+        internal Result(LyricLine[] lines,int revision) {Lines=lines;Revision=revision;}
+    }
+
     readonly Func<string,CancellationToken,Task<McpLyricFetch>> fetch;
-    readonly Dictionary<string,LyricLine[]> finished=new Dictionary<string,LyricLine[]>();
+    readonly Dictionary<string,Result> finished=new Dictionary<string,Result>();
     readonly Queue<string> order=new Queue<string>();
     readonly Stopwatch clock=Stopwatch.StartNew();
     CancellationTokenSource request;
     string songId;
     long retryAt;
-    int retries;
+    int retries,revision;
     internal string Status { get; private set; }
 
     internal ConnectedLyricsReader(Func<string,CancellationToken,Task<McpLyricFetch>> fetch) { this.fetch=fetch; }
@@ -23,18 +29,34 @@ internal sealed class ConnectedLyricsReader {
         if(id!=songId) {
             CancelRequest();
             songId=id;retryAt=0;retries=0;Status=null;
+            Result cached;
+            if(id!=null&&finished.TryGetValue(id,out cached))
+                Status=cached.Lines==null?"unavailable":"complete";
         }
         if(id==null)return null;
-        LyricLine[] lines;
-        if(finished.TryGetValue(id,out lines)) {
-            Status=lines==null?"unavailable":"complete";
-            return lines;
+        Result result;
+        if(!finished.TryGetValue(id,out result)&&request==null&&clock.ElapsedMilliseconds>=retryAt) {
+            Start(id);
+            finished.TryGetValue(id,out result);
         }
-        if(request==null&&clock.ElapsedMilliseconds>=retryAt) {
-            request=new CancellationTokenSource();
-            Read(id,request);
-        }
-        return null;
+        return result==null?null:result.Lines;
+    }
+
+    internal int RevisionFor(string id) {
+        Result result;
+        return id!=null&&finished.TryGetValue(id,out result)?result.Revision:0;
+    }
+
+    internal void Retry(string id) {
+        if(id==null)return;
+        CancelRequest();
+        songId=id;retryAt=0;retries=0;
+        Start(id);
+    }
+
+    void Start(string id) {
+        request=new CancellationTokenSource();
+        Read(id,request);
     }
 
     async void Read(string id,CancellationTokenSource owner) {
@@ -50,12 +72,17 @@ internal sealed class ConnectedLyricsReader {
                     // Treat it as having no timed lines for this session.
                     Status="unavailable";
                 }
-                if(order.Count>=64)finished.Remove(order.Dequeue());
-                order.Enqueue(id);finished[id]=lines;
+                Result previous;
+                if(!finished.TryGetValue(id,out previous)) {
+                    if(order.Count>=64)finished.Remove(order.Dequeue());
+                    order.Enqueue(id);
+                }
+                if(lines!=null)finished[id]=new Result(lines,++revision);
+                else if(previous==null)finished[id]=new Result(null,0);
             } else if(Status=="unauthorized"||Status=="insufficient-scope"||Status=="error")retryAt=long.MaxValue;
             else ScheduleRetry();
         } catch(OperationCanceledException) {
-            if(owner==request)ScheduleRetry();
+            if(owner==request) {Status="transient";ScheduleRetry();}
         } catch(Exception) {
             if(owner==request) {Status="transient";ScheduleRetry();}
         } finally {

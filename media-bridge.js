@@ -4,6 +4,7 @@
   const entries = new Map();
   let pathname = location.pathname;
   let generation = Math.floor(Math.random() * 2147483647);
+  let lyricsRevision = 0;
   function advanceGeneration() { generation = (generation + 1) % 2147483647; }
   function observationToken() {
     if (location.pathname !== pathname) {
@@ -99,7 +100,7 @@
       entries.set(id, entry);
       return entry;
     }
-    const entry = {id, video: '', image: '', coverStatus: 'waiting', lyricsStatus: 'waiting', lyricsHttpStatus: 0, lyricsSource: '', lines: []};
+    const entry = {id, video: '', image: '', coverStatus: 'waiting', lyricsStatus: 'waiting', lyricsHttpStatus: 0, lyricsSource: '', lyricsRevision: 0, lines: []};
     entries.set(id, entry);
     if (entries.size > 24) entries.delete(entries.keys().next().value);
     return entry;
@@ -141,6 +142,7 @@
     entry.lyricsStatus = lyricsStatus;
     entry.lyricsHttpStatus = status;
     entry.lyricsSource = 'webview';
+    if (lines.length) entry.lyricsRevision = ++lyricsRevision;
     return true;
   }
   function clearLyrics() {
@@ -150,6 +152,7 @@
       entry.lyricsStatus = 'waiting';
       entry.lyricsHttpStatus = 0;
       entry.lyricsSource = '';
+      entry.lyricsRevision = 0;
     }
   }
   window.SunoMiniMedia = {ensure, observationToken, observeLyrics, clearLyrics};

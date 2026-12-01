@@ -135,12 +135,17 @@ async function test(name, run) {
     assert.equal(first.lyricsStatus, 'unavailable');
     assert.equal(first.lyricsHttpStatus, 200);
     assert(p.observe(firstId, lyrics));
+    const acceptedRevision = first.lyricsRevision;
+    assert(acceptedRevision > 0);
     for (const status of [202,401,403,404,429,503]) {
       assert.equal(p.observe(firstId, null, status), false);
     }
     assert.equal(p.observe(firstId, {aligned_lyrics: []}), false);
     assert.equal(first.lyricsStatus, 'ready');
     assert.equal(first.lines.length, 3);
+    assert.equal(first.lyricsRevision, acceptedRevision);
+    assert(p.observe(firstId, lyrics));
+    assert(first.lyricsRevision > acceptedRevision, 'a fresh same-song response advances the accepted timing revision');
     assertCoverRequests(p, [firstId, otherId]);
   });
 
@@ -176,6 +181,7 @@ async function test(name, run) {
     assert.equal(track.image, image);
     assert.equal(track.coverStatus, 'video');
     assert.equal(track.lyricsStatus, 'waiting');
+    assert.equal(track.lyricsRevision, 0);
     assertCoverRequests(p, [firstId]);
   });
 

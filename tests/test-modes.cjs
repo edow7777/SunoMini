@@ -1,6 +1,6 @@
 const fs=require('node:fs'),vm=require('node:vm'),assert=require('node:assert/strict'),path=require('node:path');
 const source=fs.readFileSync(path.join(__dirname,'../player-bridge.js'),'utf8');
-function harness(count=4, album=false, japanese=false, mediaApi) {
+function harness(count=4, album=false, japanese=false, mediaApi, probeOnly=false) {
   const ids=Array.from({length:count},(_,i)=>`00000000-0000-4000-8000-${String(i+1).padStart(12,'0')}`);
   let selected=-1,time=0,delayed=false,pending=-1,blocked=-1,now=0,visible=count,seed=42,dropped=0,listPresent=true;
   const listeners={},clicks=[],media={duration:200,volume:1,ended:false,paused:true,
@@ -38,9 +38,9 @@ function harness(count=4, album=false, japanese=false, mediaApi) {
     return [];
   }};
   const math=Object.create(Math);math.random=()=>{seed=(seed*1664525+1013904223)>>>0;return seed/2**32;};
-  const context={window:{SunoMiniMedia:mediaApi},document,location,URL,console,Math:math,Date:{now:()=>now}};vm.runInNewContext(source,context);
+  const context={window:{SunoMiniMedia:mediaApi,SunoMiniPlaylistProbeOnly:probeOnly},document,location,URL,console,Math:math,Date:{now:()=>now}};vm.runInNewContext(source,context);
   const app=context.window.SunoMini;
-  return {app,media,ids,location,clicks,selected:()=>selected,finish(){media.currentTime=200;media.ended=true;media.paused=true;let stopped=false;listeners.ended({target:media,stopImmediatePropagation(){stopped=true;}});return stopped;},
+  return {app,probe:context.window.SunoMiniPlaylistProbe,media,ids,location,clicks,selected:()=>selected,finish(){media.currentTime=200;media.ended=true;media.paused=true;let stopped=false;listeners.ended({target:media,stopImmediatePropagation(){stopped=true;}});return stopped;},
     async flush(){for(let i=0;i<4;i++)await Promise.resolve();app.state();},list(present){listPresent=present;},drop(n){dropped=n;},delay(value){delayed=value;},complete(){activate(pending);},block(i){blocked=i;},visible(n){visible=n;},advance(ms){now+=ms;},external(i){activate(i);}};
 }
   const checks=[];async function test(name,fn){await fn();checks.push(name);}

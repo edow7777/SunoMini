@@ -79,7 +79,12 @@ internal sealed class SunoLyricsAuthorization
         return ConnectAsync(cancellation, false);
     }
 
-    internal async Task<bool> ConnectAsync(CancellationToken cancellation, bool allowProviderVisuals)
+    internal Task<bool> ConnectAsync(CancellationToken cancellation, bool allowProviderVisuals)
+    {
+        return ConnectAsync(cancellation, allowProviderVisuals, false);
+    }
+
+    internal async Task<bool> ConnectAsync(CancellationToken cancellation, bool allowProviderVisuals, bool forceReconnect)
     {
         using (var lifetime = BeginOperation(cancellation))
         {
@@ -92,11 +97,14 @@ internal sealed class SunoLyricsAuthorization
                 await operations.WaitAsync(token).ConfigureAwait(false);
                 entered = true;
                 lock (guard) lastConnectIssue = null;
-                if (IsConnected) return true;
-                await ExpireAccessOnlyGrantAsync().ConfigureAwait(false);
-                var migration = await MigrateStoredGrantAsync(allowProviderVisuals, token).ConfigureAwait(false);
-                if (migration != StoredGrantMigration.Unavailable)
-                    return migration == StoredGrantMigration.Connected;
+                if (IsConnected && !forceReconnect) return true;
+                if (!forceReconnect)
+                {
+                    await ExpireAccessOnlyGrantAsync().ConfigureAwait(false);
+                    var migration = await MigrateStoredGrantAsync(allowProviderVisuals, token).ConfigureAwait(false);
+                    if (migration != StoredGrantMigration.Unavailable)
+                        return migration == StoredGrantMigration.Connected;
+                }
                 token.ThrowIfCancellationRequested();
                 listener.Start(4);
                 var redirect = new Uri("http://127.0.0.1:" + ((IPEndPoint)listener.LocalEndpoint).Port + CallbackPath);

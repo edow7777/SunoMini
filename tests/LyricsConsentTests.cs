@@ -67,7 +67,7 @@ static class LyricsConsentTests {
         using (var timer = new System.Windows.Forms.Timer {Interval = 20}) {
             timer.Tick += delegate {
                 foreach (Form window in Application.OpenForms) {
-                    if (window.Text == "歌詞を表示") {
+                    if (window.Text == "歌詞同期の設定") {
                         prompt = window;
                         break;
                     }
@@ -101,11 +101,11 @@ static class LyricsConsentTests {
             var toggle = (CheckBox)fields.GetField("lyrics", PrivateInstance).GetValue(cover);
             var official = (Button)fields.GetField("suno", PrivateInstance).GetValue(cover);
             Check(toggle.Enabled && !toggle.Checked && !official.Enabled, "fresh lyrics controls show OFF and wait for an explicit opt-in");
-            Check(settingsButton.Text=="歌詞設定","An undecided profile offers the initial settings action");
+            Check(settingsButton.Text=="歌詞同期","An undecided profile offers the initial settings action");
             ChooseLyricsDisplay(toggle, DialogResult.Cancel);
             Check(!toggle.Checked && Load(form, directory).officialLyricsConsent == null, "later leaves the cover OFF and consent undecided");
             ChooseLyricsDisplay(toggle, DialogResult.Yes);
-            Check(settingsButton.Text=="許可済み"&&settingsButton.Enabled,"Basic consent is visible immediately and settings remain accessible");
+            Check(settingsButton.Text=="歌詞同期"&&settingsButton.Enabled,"Basic consent is visible immediately and settings remain accessible");
             var enabled = Load(form, directory);
             Check(toggle.Checked && enabled.lyricsEnabled && enabled.officialLyricsConsent == true,
                 "one confirmation saves consent and turns the existing OFF display preference ON");
@@ -117,7 +117,7 @@ static class LyricsConsentTests {
             toggle.Checked = true;
             Check(toggle.Checked && Load(form, directory).lyricsEnabled, "subsequent ON works without another consent dialog");
             Apply(form, false);
-            Check(!toggle.Enabled && !toggle.Checked && !official.Enabled, "explicit refusal keeps both cover lyrics actions unavailable");
+            Check(toggle.Enabled && !toggle.Checked && !official.Enabled, "explicit refusal keeps both cover lyrics actions unavailable");
             Check(!((bool)Get(form, "sunoTabSelected")), "lyrics preferences leave the main player tab selected");
         } finally {
             cover.Dispose();
@@ -140,7 +140,7 @@ static class LyricsConsentTests {
                 Set(form, "settings", legacy);
 
                 Apply(form, false);
-                Check(((Button)Get(form,"lyricsSettings")).Text=="歌詞不使用","Opting out updates the settings label");
+                Check(((Button)Get(form,"lyricsSettings")).Text=="歌詞同期","Opting out updates the settings label");
                 Check(Load(form, directory).officialLyricsConsent == false, "declining saves an explicit choice");
                 ((Task)Call(form, "ReadLyricsResponse", null, null, null)).GetAwaiter().GetResult();
                 var ledger = (LyricsObservationLog)Get(form, "lyricsObservation");

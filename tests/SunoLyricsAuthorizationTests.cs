@@ -42,6 +42,16 @@ internal static class SunoLyricsAuthorizationTests
             var path = Path.Combine(directory, "suno-lyrics-oauth.dpapi");
             Check(File.Exists(path) && !Encoding.UTF8.GetString(File.ReadAllBytes(path)).Contains("test-refresh"),
                 "DPAPI grant contains no plaintext refresh token.");
+            var originalGrant = File.ReadAllBytes(path);
+            var cancelledReconnect = new SunoLyricsAuthorization(directory, service, _ => { throw new OperationCanceledException(); });
+            Check(!await cancelledReconnect.ConnectAsync(timeout.Token, true, true) && cancelledReconnect.IsConnected &&
+                Convert.ToBase64String(File.ReadAllBytes(path)) == Convert.ToBase64String(originalGrant),
+                "Cancelled forced reconnect retains the working grant.");
+            var rejectedService = new Service { BroadGrant = true };
+            var rejectedReconnect = new SunoLyricsAuthorization(directory, rejectedService, uri => { Task.Run(() => BrowserAsync(uri, rejectedService)); });
+            Check(!await rejectedReconnect.ConnectAsync(timeout.Token, true, true) && rejectedReconnect.IsConnected &&
+                Convert.ToBase64String(File.ReadAllBytes(path)) == Convert.ToBase64String(originalGrant),
+                "Rejected forced reconnect retains the working grant.");
             var reloaded = new SunoLyricsAuthorization(directory, service, _ => { throw new InvalidOperationException("Unexpected browser."); });
             service.FailRefresh = true;
             Check(await reloaded.GetAccessTokenAsync(timeout.Token) == null && reloaded.IsConnected && File.Exists(path),

@@ -136,6 +136,10 @@
   let lastAudio = null;
   let audioClock = null;
   let playlistId = location.pathname;
+  let refreshedTitle = null;
+  let retainedTrack = null;
+  let deferredTrackId = '';
+  let deferredOrder = null;
   const documentToken = window.crypto?.randomUUID?.() || Date.now().toString(36) + Math.random().toString(36);
   let queueGeneration = 0;
   const queueToken = () => documentToken + ':' + queueGeneration;
@@ -143,8 +147,10 @@
     if (playlistId !== location.pathname) {
       queue = []; disabledIds.clear(); expected = 0; managed = false; requestedId = ''; pausedRequestId = ''; exhausted = false;
       remaining = []; history = []; cursor = -1; queueSignature = ''; error = '';
+      refreshedTitle = null; retainedTrack = null; deferredTrackId = ''; deferredOrder = null;
       requestVersion++; queueGeneration++; playlistId = location.pathname;
     }
+    if (refreshedTitle !== null) return;
     const list = [...document.querySelectorAll('main ul[aria-label]')].find(e => /\d/.test(e.getAttribute('aria-label')));
     // Hydration can briefly replace the list node. Keep the last complete queue
     // on this same playlist until a new list is present; navigation resets it above.
@@ -168,12 +174,13 @@
     const signature = queue.map(t => t.id).join('|');
     if (signature !== queueSignature) { queueSignature = signature; resetOrder(logicalId()); exhausted = false; }
     if (expected > 0 && queue.length < expected) rows.at(-1)?.scrollIntoView({block: 'end'});
+    return true;
   }
   function button(action) {
     return document.querySelector(`[aria-label="Playbar: ${action === 'play' ? 'Play' : 'Pause'} button"]`) || document.querySelector(`[aria-label="プレイバー：${action === 'play' ? '再生' : '一時停止'}ボタン"]`);
   }
-  function available() { return expected > 0 && queue.length === expected; }
-  const logicalId = () => requestedId || currentId();
+  function available() { return (expected > 0 || refreshedTitle !== null) && queue.length === expected; }
+  const logicalId = () => deferredTrackId || requestedId || currentId();
   function mixed(ids) {
     const result = [...ids];
     for (let i = result.length - 1; i > 0; i--) { const j = Math.floor(Math.random() * (i + 1)); [result[i], result[j]] = [result[j], result[i]]; }
@@ -196,6 +203,60 @@
     const row = link?.closest('[role="group"]');
     return row?.querySelector('[aria-label^="Play "]') || row?.querySelector('button[aria-label$="を再生"]') || row?.querySelector('[role="button"][aria-label$="を再生"]');
   }
+  const playlistUrl = () => 'https://' + location.hostname + location.pathname;
+  function readPlaylistForRefresh() {
+    if (!collect()) return null;
+    const title = clean(document.querySelector('main h1')?.textContent);
+    if (!title || queue.length !== expected || new Set(queue.map(track => track.id)).size !== expected) return null;
+    return {url: playlistUrl(), title, tracks: queue};
+  }
+  function matchingPlaylist(candidate) {
+    try {
+      const url = new URL(candidate?.url);
+      return url.protocol === 'https:' && ['suno.com', 'www.suno.com'].includes(url.hostname) &&
+        url.pathname.replace(/\/$/, '').toLowerCase() === location.pathname.replace(/\/$/, '').toLowerCase();
+    } catch { return false; }
+  }
+  function applyPlaylistRefresh(candidate, token) {
+    collect();
+    if (token !== queueToken() || !matchingPlaylist(candidate) || !clean(candidate.title) || !Array.isArray(candidate.tracks)) return null;
+    const incoming = candidate.tracks;
+    const ids = new Set(incoming.map(track => track?.id));
+    if (ids.size !== incoming.length || incoming.some(track => !validId(track?.id) || !clean(track?.title))) return null;
+    const oldIds = new Set(queue.map(track => track.id));
+    const added = incoming.filter(track => !oldIds.has(track.id)).map(track => track.id);
+    const removed = queue.filter(track => !ids.has(track.id)).length;
+    const reordered = queue.filter(track => ids.has(track.id)).map(track => track.id).join('|') !==
+      incoming.filter(track => oldIds.has(track.id)).map(track => track.id).join('|');
+    const changed = candidate.title !== (refreshedTitle ?? clean(document.querySelector('main h1')?.textContent)) ||
+      JSON.stringify(queue) !== JSON.stringify(incoming) || !available();
+    if (!changed) return {status: 'unchanged', added: 0, removed: 0, count: expected, reordered: false};
+    if (deferredTrackId && !ids.has(deferredTrackId)) clearDeferredTrack(true);
+    const activeId = currentId();
+    if (ids.has(activeId)) retainedTrack = null;
+    else retainedTrack = queue.find(track => track.id === activeId) || retainedTrack;
+    // Leave current/pending playback and cursor intact. The history walker skips
+    // removed entries and any new IDs join the end of the current shuffle cycle.
+    remaining = remaining.filter(id => ids.has(id));
+    if (shuffle) remaining.push(...mixed(added.filter(id => enabled(id))));
+    if (deferredOrder) deferredOrder.remaining = deferredOrder.remaining.filter(id => ids.has(id))
+      .concat(remaining.filter(id => added.includes(id)));
+    queue = incoming;
+    queueSignature = incoming.map(track => track.id).join('|');
+    expected = incoming.length;
+    refreshedTitle = candidate.title;
+    queueGeneration++;
+    return {status: 'updated', added: added.length, removed, count: expected, reordered};
+  }
+  if (window.SunoMiniPlaylistProbeOnly) {
+    window.SunoMiniPlaylistProbe = readPlaylistForRefresh;
+    return;
+  }
+  function clearDeferredTrack(restoreOrder) {
+    if (restoreOrder && deferredOrder) ({history, cursor, remaining, exhausted} = deferredOrder);
+    deferredTrackId = '';
+    deferredOrder = null;
+  }
   function playIndex(index) {
     collect();
     if (!available()) { error = 'プレイリストの全曲を読み込み中です。SUNO画面を確認してください。'; return false; }
@@ -207,8 +268,15 @@
     const trigger = same ? null : rowButton(target.id);
     lastStartTriggerFound = !!trigger;
     const triggerReady = trigger && trigger.getAttribute('aria-disabled') !== 'true';
+    if (!same && !trigger && refreshedTitle !== null) {
+      if (!deferredOrder) deferredOrder = {history: history.slice(), cursor, remaining: remaining.slice(), exhausted};
+      error = ''; exhausted = false; wantsPaused = false; pausedRequestId = '';
+      requestedId = ''; deferredTrackId = target.id; requestVersion++;
+      return true;
+    }
     if (!same && !triggerReady && element?.currentSrc) { error = '曲の再生ボタンが見つかりません。SUNO画面を確認してください。'; return false; }
     error = ''; exhausted = false; wantsPaused = false; pausedRequestId = '';
+    clearDeferredTrack(false);
     const version = ++requestVersion;
     requestedId = target.id;
     requestAttempts = 0; lastRequestAt = Date.now();
@@ -224,13 +292,23 @@
     return true;
   }
   function start(index) { if (!playIndex(index)) return false; resetOrder(queue[index].id); return true; }
-  function pause() { wantsPaused = true; pausedRequestId = requestedId; const control = button('pause'); if (control) control.click(); else audio()?.pause(); }
+  function startTrack(id, token) {
+    collect();
+    return token === queueToken() && start(queue.findIndex(track => track.id === id));
+  }
+  function pause() { clearDeferredTrack(true); wantsPaused = true; pausedRequestId = requestedId; const control = button('pause'); if (control) control.click(); else audio()?.pause(); }
+  function canResumeRetained() {
+    return retainedTrack !== null && retainedTrack.id === currentId() && !!audio() && !audio().ended;
+  }
   async function resume() {
     collect();
-    if (!available() || !enabledIds().length) return false;
+    const resumeRetained = canResumeRetained();
+    if (!available() || (!resumeRetained && !enabledIds().length)) return false;
     const index = queue.findIndex(t => t.id === currentId() && enabled(t.id));
-    if (index < 0 || exhausted) return start(firstIndex());
-    if (audio()?.ended) return start(index);
+    if (!resumeRetained) {
+      if (index < 0 || exhausted) return start(firstIndex());
+      if (audio()?.ended) return start(index);
+    }
     ensureOrder();
     managed = true; wantsPaused = false; pausedRequestId = '';
     const control = button('play');
@@ -239,7 +317,7 @@
   }
   function sequentialTarget(delta) {
     const index = queue.findIndex(t => t.id === logicalId());
-    if (index < 0) return firstIndex();
+    if (index < 0) return delta < 0 && retainedTrack?.id === logicalId() ? queue.findLastIndex(track => enabled(track.id)) : firstIndex();
     for (let step = 1; step <= queue.length; step++) {
       const next = index + delta * step;
       if ((next < 0 || next >= queue.length) && repeatMode === 'off') return -1;
@@ -250,7 +328,7 @@
   }
   function historyTarget(delta) {
     for (let target = cursor + delta; target >= 0 && target < history.length; target += delta)
-      if (enabled(history[target])) return target;
+      if (enabled(history[target]) && queue.some(track => track.id === history[target])) return target;
     return -1;
   }
   function canMove(delta) {
@@ -263,7 +341,7 @@
     collect();
     if (!available() || !enabledIds().length || (delta !== 1 && delta !== -1)) return false;
     const index = queue.findIndex(t => t.id === logicalId());
-    if (index < 0) return start(firstIndex());
+    if (index < 0 && retainedTrack?.id !== logicalId()) return start(firstIndex());
     if (!shuffle) return playIndex(sequentialTarget(delta));
     ensureOrder();
     const target = historyTarget(delta);
@@ -316,6 +394,28 @@
     if (typeof options.shuffle === 'boolean' && shuffle !== options.shuffle) { shuffle = options.shuffle; resetOrder(logicalId()); }
     if (Number.isFinite(options.volume)) setVolume(options.volume);
   }
+  function exportDeferredPlaylistTrack(id, token) {
+    collect();
+    if (!id || deferredTrackId !== id || token !== queueToken() || refreshedTitle === null) return null;
+    return {id, url: playlistUrl(), title: refreshedTitle, tracks: queue, disabled: Array.from(disabledIds),
+      order: {history, cursor, remaining}, fallbackOrder: deferredOrder, shuffle};
+  }
+  function resumeDeferredPlaylistTrack(saved) {
+    collect();
+    if (!matchingPlaylist(saved)) return 'unavailable';
+    const trigger = rowButton(saved.id);
+    if (!available() || !trigger || trigger.getAttribute('aria-disabled') === 'true') return 'waiting';
+    if (!restoreDeferredPlaylistQueue(saved, true)) return 'unavailable';
+    return playIndex(queue.findIndex(track => track.id === saved.id)) ? 'started' : 'unavailable';
+  }
+  function restoreDeferredPlaylistQueue(saved, useRequestedOrder = false) {
+    if (!applyPlaylistRefresh(saved, queueToken())) return false;
+    saved.disabled.forEach(id => disabledIds.add(id));
+    const order = useRequestedOrder ? saved.order : saved.fallbackOrder;
+    if (order && shuffle === saved.shuffle) ({history, cursor, remaining} = order);
+    else resetOrder(useRequestedOrder ? saved.id : currentId());
+    return true;
+  }
   document.addEventListener('playing', event => {
     if (event.target !== audio()) return;
     event.target.volume = volume;
@@ -331,9 +431,9 @@
     if (!event.target.ended || requestedId) return;
     collect();
     const index = queue.findIndex(t => t.id === currentId());
-    if (index < 0 || !available()) { managed = false; error = 'プレイリストを再読み込みしてください。'; return; }
+    if ((index < 0 && retainedTrack?.id !== currentId()) || !available()) { managed = false; error = 'プレイリストを再読み込みしてください。'; return; }
     // Repeat-one applies to natural completion; manual next/previous still work.
-    if (repeatMode === 'one' && enabled(queue[index].id)) { playIndex(index); return; }
+    if (repeatMode === 'one' && index >= 0 && enabled(queue[index].id)) { playIndex(index); return; }
     if (!move(1)) { managed = false; exhausted = true; }
   }, true);
   function observeAudioClock(id, element, playing) {
@@ -369,11 +469,12 @@
     if (requestedId && Date.now() > transition) { requestedId = ''; managed = false; pause(); error = '曲の読み込みが完了しませんでした。再生をやり直してください。'; }
     ensureOrder();
     const index = queue.findIndex(t => t.id === id);
-    if (managed && id && index < 0 && Date.now() > transition) { pause(); managed = false; error = '登録プレイリスト外の曲を停止しました。'; }
+    if (retainedTrack?.id !== id) retainedTrack = null;
+    if (managed && id && index < 0 && retainedTrack === null && Date.now() > transition) { pause(); managed = false; error = '登録プレイリスト外の曲を停止しました。'; }
     const links = [...document.querySelectorAll('a[aria-label^="Playbar: Title for "]')];
     const title = links.find(e => clean(e.textContent)) || jpBar('title');
     const media = id ? window.SunoMiniMedia?.ensure(id) || null : null;
-    const queueTrack = index >= 0 ? queue[index] : queue.find(track => track.id === id);
+    const queueTrack = index >= 0 ? queue[index] : retainedTrack;
     // SUNO changes Playbar markup periodically. Prefer the live Playbar image when present,
     // then fall back to the already-loaded playlist artwork and finally song metadata.
     const cover = id ? (playbarCover() || queueTrack?.cover || media?.image || '') : '';
@@ -393,9 +494,11 @@
     return {
       playbackDiagnostics,
       sunoLoginState: sunoLoginState(),
-      playlistUrl: 'https://' + location.hostname + location.pathname,
-      playlistTitle: clean(document.querySelector('main h1')?.textContent), expected,
+      playlistUrl: playlistUrl(),
+      playlistTitle: refreshedTitle ?? clean(document.querySelector('main h1')?.textContent), expected,
       queueToken: queueToken(),
+      deferredPlaylistTrackId: deferredTrackId,
+      canResumeRetained: canResumeRetained(),
       tracks: queue.map(t => ({...t, enabled: enabled(t.id)})), playableCount: enabledIds().length, ready: available(), error, index, repeatMode, shuffle, managed,
       canPrevious: canMove(-1),
       canNext: canMove(1),
@@ -409,5 +512,6 @@
   function expectsLyrics(id) {
     return validId(id) && [currentId(), requestedId].some(active => active && active.toLowerCase() === id.toLowerCase());
   }
-  window.SunoMini = {state, start, pause, resume, toggle, stop, move, seek, setVolume, configure, setTrackEnabled, toggleTrackEnabled, expectsLyrics};
+  window.SunoMini = {state, start, startTrack, pause, resume, toggle, stop, move, seek, setVolume, configure, setTrackEnabled, toggleTrackEnabled, expectsLyrics,
+    applyPlaylistRefresh, exportDeferredPlaylistTrack, resumeDeferredPlaylistTrack, restoreDeferredPlaylistQueue};
 })();

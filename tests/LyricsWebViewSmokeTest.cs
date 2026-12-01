@@ -61,9 +61,13 @@ static class LyricsWebViewSmokeTest {
         if (!passed) throw new Exception(description);
     }
 
-    static async Task WaitFor(Func<bool> predicate, string description) {
-        for (int attempt = 0; attempt < 60; attempt++) {
-            if (predicate()) return;
+    static Task WaitFor(Func<bool> predicate, string description, int attempts=60) {
+        return WaitFor(()=>Task.FromResult(predicate()),description,attempts);
+    }
+
+    static async Task WaitFor(Func<Task<bool>> predicate, string description, int attempts=60) {
+        for (int attempt = 0; attempt < attempts; attempt++) {
+            if (await predicate()) return;
             await Task.Delay(180);
         }
         throw new TimeoutException(description);
@@ -139,6 +143,8 @@ static class LyricsWebViewSmokeTest {
         }
         Check(!showedModal && settings.officialLyricsConsent == null,
             "Normal startup must load the playlist without asking for or granting lyrics consent.");
+        Check(Get<Label>(form, "lyricsTrackStatus").Text.Contains("歌詞同期"),
+            "The main player must point to the lyrics setting when use is undecided.");
         Console.WriteLine("PASS fresh normal startup loads a playlist with lyrics consent still undecided.");
         // The application observer is attached to the primary control. Keep it as the sole browser.
         typeof(PlayerForm).GetField("playbackEnvironment", Private).SetValue(form, null);
@@ -191,7 +197,8 @@ static class LyricsWebViewSmokeTest {
         await CheckReaderLifecycle(form, browser);
     }
 
-    static void ServeOfflineSong(WebView2 view, string id, bool fetchLyrics) {
+    static void ServeOfflineSong(WebView2 view, string id, bool fetchLyrics, bool pageAvailable=true,
+        string timedLine=FallbackLine, bool cookiePrompt=false) {
         string songUrl = "https://suno.com/song/" + id;
         Action configure = delegate {
             var core = view.CoreWebView2;
@@ -200,22 +207,38 @@ static class LyricsWebViewSmokeTest {
             core.WebResourceRequested += delegate(object sender, CoreWebView2WebResourceRequestedEventArgs e) {
                 string body = "", contentType = "text/plain", reason = "Fixture refused";
                 int status = 403;
-                if (e.Request.Method == "GET" && e.Request.Uri == songUrl) {
+                if (pageAvailable && e.Request.Method == "GET" && e.Request.Uri == songUrl) {
                     var clip = new {id=id,is_public=true,metadata=new {prompt="Do not show the raw prompt",has_vocal=true}};
                     string frame = "0:" + Json.Serialize(clip);
                     body = "<!doctype html><meta charset='utf-8'><title>Offline song page</title>" +
-                        "<link rel='canonical' href='" + songUrl + "'><button>Log in</button>" +
+                        "<link rel='canonical' href='" + songUrl + "'><main id='site'" + (cookiePrompt?" aria-hidden='true'":"") +
+                        "><button>Log in</button>" +
                         "<div role='tablist'><button role='tab' aria-selected='true'>Lyrics</button></div>" +
                         "<div><div><section><div hidden>Do not show the editor</div>" +
-                        "<p class='whitespace-pre-wrap'>" + PublicLine + "</p></section></div></div>" +
+                        "<p class='whitespace-pre-wrap'>" + PublicLine + "</p></section></div></div></main>" +
                         "<script>self.__next_f=[];</script>" +
                         "<script>self.__next_f.push(" + Json.Serialize(new object[] {1,frame}) + ");</script>";
+                    if(cookiePrompt)
+                        body+="<div id='cmp-first-layer' role='dialog' aria-hidden='true' aria-modal='true' aria-labelledby='cmp-first-layer-title' aria-describedby='cmp-first-layer-message'>" +
+                            "<h2 id='cmp-first-layer-title'>We use cookies</h2><p id='cmp-first-layer-message'>Optional cookies used here.</p>" +
+                            "<button id='cmp-first-layer-btn-customize' onclick=\"this.parentElement.hidden=true;" +
+                            "document.getElementById('cmp-second-layer').hidden=false\">Customize</button>" +
+                            "<button id='cmp-first-layer-btn-deny-all'>Reject All</button>" +
+                            "<button id='cmp-first-layer-btn-accept-all'>Accept All</button></div>" +
+                            "<div id='cmp-second-layer' hidden role='dialog' aria-modal='true' aria-labelledby='cmp-second-layer-message'>" +
+                            "<h2 id='cmp-second-layer-message'>Cookie preferences</h2><button id='cmp-second-layer-btn-save'>Save</button>" +
+                            "<button id='cmp-second-layer-btn-deny-all' onclick=\"window.cookieChoice='reject';this.parentElement.remove();" +
+                            "document.getElementById('guest-welcome').hidden=false\">Reject All</button></div>" +
+                            "<div id='guest-welcome' hidden role='dialog' aria-modal='true' aria-labelledby='welcome-title'>" +
+                            "<h2 id='welcome-title'>Join Fixture artist on Suno</h2><p>Like what you hear? Make your own music.</p>" +
+                            "<button aria-label='Close' onclick=\"this.parentElement.remove();" +
+                            "document.getElementById('site').removeAttribute('aria-hidden')\">Close</button></div>";
                     contentType = "text/html";
                     reason = "OK";
                     status = 200;
                 } else if (fetchLyrics && e.Request.Method == "GET" && e.Request.Uri == LyricsUrl) {
                     body = Json.Serialize(new {clip_id = id, aligned_lyrics = new[] {
-                        new {text = FallbackLine, start_s = Start, end_s = End}
+                        new {text = timedLine, start_s = Start, end_s = End}
                     }});
                     contentType = "application/json";
                     reason = "OK";
@@ -251,6 +274,9 @@ static class LyricsWebViewSmokeTest {
 
         Call(form, "ToggleLyrics");
         File.Delete(localPath);
+        var offAction=Get<Button>(form, "lyricsTrackAction");
+        Check(Get<Label>(form, "lyricsTrackStatus").Text.Contains("OFF")&&offAction.Enabled&&offAction.Text=="歌詞を表示",
+            "Lyrics OFF must offer an accessible way to re-enable display without starting a lookup.");
         await WaitFor(() => {
             Call(form, "Render");
             return !Get<string>(form, "publicState").Contains(LocalLine);
@@ -260,25 +286,71 @@ static class LyricsWebViewSmokeTest {
         Get<Snapshot>(form, "current").track.media = new TrackMedia {
             id = NextSongId, lyricsStatus = "ready", lines = new[] {new LyricLine {text = "Stale timing", start = Start}}
         };
-        Call(form, "ToggleLyrics");
+        offAction.PerformClick();
+        await WaitFor(() => {
+            Call(form, "Render");
+            return Get<OfficialLyricsReader>(form, "lyricsReader") != null;
+        }, "Timing for another song prevented the current song's fallback.");
         var reader = Get<OfficialLyricsReader>(form, "lyricsReader");
-        Check(reader != null, "Timing for another song prevented the current song's fallback.");
         var page = ReaderField<Form>(reader, "page");
+        page.Opacity=0;
+        page.StartPosition=FormStartPosition.Manual;
+        page.Location=form.Location;
         var fallback = ReaderField<WebView2>(reader, "view");
         Check(fallback != null && !page.Visible, "The fallback view should load with its window hidden.");
-        ServeOfflineSong(fallback, SongId, true);
+        ServeOfflineSong(fallback, SongId, true, cookiePrompt:true);
         Call(form, "Render");
         Check(ReaderField<WebView2>(reader, "view") == fallback, "A repeated render restarted the in-flight fallback.");
         var songUrl = new Uri("https://suno.com/song/" + SongId);
         await WaitFor(() => fallback.Source == songUrl && fallback.CoreWebView2 != null &&
             fallback.CoreWebView2.DocumentTitle == "Offline song page", "The hidden WebView did not reach its offline song page.");
+        var lyricStatus = Get<Label>(form, "lyricsTrackStatus");
+        var retryAction = Get<Button>(form, "lyricsTrackAction");
+        await WaitFor(() => {
+            Call(form, "Render");
+            return retryAction.Text=="Cookie設定を開く";
+        }, "The cookie prompt did not reach the player as an actionable state.");
+        Check(!page.Visible&&lyricStatus.Text.Contains("Cookie設定")&&
+            !Get<string>(form, "publicState").Contains(PublicLine)&&
+            !Get<string>(form, "publicState").Contains(lyricStatus.Text)&&
+            await fallback.CoreWebView2.ExecuteScriptAsync("window.cookieChoice ?? null")=="null",
+            "The app disclosed lyrics behind the cookie prompt, made a choice, or included the operator message in OBS.");
+        retryAction.PerformClick();
+        Check(page.Visible&&ReaderField<WebView2>(reader, "view")==fallback,
+            "Cookie settings did not open the exact official reader requiring a choice.");
+        await fallback.CoreWebView2.ExecuteScriptAsync("document.getElementById('cmp-first-layer-btn-customize').click()");
+        page.Close();
+        Check(!page.Visible&&retryAction.Text=="Cookie設定を開く","Closing while customizing removed the action needed to resume the cookie choice.");
+        retryAction.PerformClick();
+        Check(page.Visible&&ReaderField<WebView2>(reader, "view")==fallback,"Reopening cookie options replaced the official view.");
+        await fallback.CoreWebView2.ExecuteScriptAsync("document.getElementById('cmp-second-layer-btn-deny-all').click()");
+        await WaitFor(() => {
+            Call(form, "Render");
+            return retryAction.Text=="公式画面を開く"&&lyricStatus.Text.Contains("案内を閉じる");
+        }, "The verified guest invitation did not remain actionable after the cookie choice.");
+        Check(!Get<string>(form, "publicState").Contains(PublicLine),"The app published lyrics through the guest invitation.");
+        await fallback.CoreWebView2.ExecuteScriptAsync("document.querySelector('#guest-welcome button[aria-label=Close]').click()");
         await WaitFor(() => {
             Call(form, "Render");
             return Get<string>(form, "publicState").Contains(PublicLine);
-        }, "The hidden guest WebView did not publish the official visible Lyrics text.");
+        }, "The verified guest WebView did not resume extracting visible Lyrics after the explicit choices.");
+        Check(page.Visible,"The official reader closed while the user had its settings page open.");
+        page.Close();
         var untimed = Get<string>(form, "publicState");
         Check(!untimed.Contains("Do not show the raw prompt") && !untimed.Contains("Do not show the editor") &&
             reader.PublicLyricsFor(NextSongId) == null, "The public text escaped the selected visible panel or song.");
+        Check(lyricStatus.Text.Contains("時刻情報なし") && retryAction.Enabled &&
+            retryAction.AccessibleName==retryAction.Text,
+            "The current song's untimed fallback did not offer an operator retry.");
+        retryAction.PerformClick();
+        var initialFallback=fallback;
+        fallback=ReaderField<WebView2>(reader, "view");
+        Check(fallback!=null&&initialFallback.IsDisposed&&fallback!=initialFallback&&
+            Get<string>(form, "publicState").Contains(PublicLine)&&lyricStatus.Text.Contains("再取得中"),
+            "Retrying public text did not preserve the current text until the fresh hidden view was ready.");
+        ServeOfflineSong(fallback, SongId, true);
+        await WaitFor(() => fallback.Source == songUrl && fallback.CoreWebView2 != null &&
+            fallback.CoreWebView2.DocumentTitle == "Offline song page", "The same-song retry did not load the official route.");
         await fallback.CoreWebView2.ExecuteScriptAsync("void fetch(" + Json.Serialize(LyricsPath) +
             ", {credentials: 'omit'}).then(response => response.json())");
         try {
@@ -303,9 +375,40 @@ static class LyricsWebViewSmokeTest {
         Check(publishedTrack.media.id == publishedTrack.id && publishedTrack.media.lines[0].text == FallbackLine &&
             activeTrack.media.id == SongId, "Equivalent UUID casing did not preserve ready timing on the published media.");
 
-        page.Opacity = 0;
-        page.StartPosition = FormStartPosition.Manual;
-        page.Location = form.Location;
+        retryAction.PerformClick();
+        var failedView = ReaderField<WebView2>(reader, "view");
+        Check(failedView!=null&&lyricStatus.Text.Contains("再取得中")&&
+            Get<string>(form, "publicState").Contains(FallbackLine),
+            "Retrying timed lyrics temporarily dropped the current timed lines.");
+        ServeOfflineSong(failedView, SongId, false, false);
+        await WaitFor(() => {
+            Call(form, "Render");
+            return lyricStatus.Text.Contains("再取得できません");
+        }, "A failed official song-page retry did not report the current track's error.", 110);
+        Check(Get<string>(form, "publicState").Contains(FallbackLine)&&
+            !Get<string>(form, "publicState").Contains(lyricStatus.Text),
+            "The failed retry leaked its operator status or cleared working OBS lyrics.");
+
+        const string updatedLine="Measured timing returned by a fresh retry";
+        retryAction.PerformClick();
+        var updatedView = ReaderField<WebView2>(reader, "view");
+        ServeOfflineSong(updatedView, SongId, true, timedLine: updatedLine);
+        await WaitFor(() => updatedView.Source == songUrl && updatedView.CoreWebView2 != null&&
+            updatedView.CoreWebView2.DocumentTitle == "Offline song page", "The second same-song retry did not open the route.");
+        await updatedView.CoreWebView2.ExecuteScriptAsync("void fetch(" + Json.Serialize(LyricsPath) +
+            ", {credentials: 'omit'}).then(response => response.json())");
+        await WaitFor(async () => {
+            await (Task)Call(form, "Poll");
+            return Get<string>(form, "publicState").Contains(updatedLine) && lyricStatus.Text=="歌詞同期済み";
+        }, "A fresh same-ID timed response did not replace the existing lines and clear the retry status.");
+        activeTrack=Get<Snapshot>(form, "current").track;
+        activeTrack.id = NextSongId;
+        Call(form, "Render");
+        Check(!Get<string>(form, "publicState").Contains(updatedLine)&&
+            !lyricStatus.Text.Contains("再取得できません"), "Changing songs retained the previous retry's text or status.");
+        activeTrack.id = SongId.ToUpperInvariant();
+        Call(form, "Render");
+
         Call(form, "ShowOfficialLyrics");
         var manual = ReaderField<WebView2>(reader, "view");
         Check(page.Visible && manual != null, "Manual opening failed while fallback was suppressed.");
@@ -325,7 +428,7 @@ static class LyricsWebViewSmokeTest {
         page.Close();
         Check(!page.Visible && ReaderField<WebView2>(reader, "view") == null && nextView.IsDisposed,
             "Closing the manual page with lyrics off retained its WebView.");
-        Console.WriteLine("PASS current timing and lyrics off suppress the hidden view while offline fallback and manual navigation still work.");
+        Console.WriteLine("PASS offline public fallback, same-song retry retention and replacement, failure status, track change, and manual navigation.");
     }
 
     [STAThread]

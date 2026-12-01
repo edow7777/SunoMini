@@ -16,11 +16,11 @@ if ((Test-Path -LiteralPath $testRoot) -and (Get-ChildItem -LiteralPath $testRoo
     throw 'The output directory must be empty to keep the tests isolated.'
 }
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
-if (-not $NativeOnly -and -not $WebViewSmoke) { foreach ($test in @('test-queue-off.cjs', 'test-modes.cjs', 'test-cover.cjs', 'cover-fallback-smoke.js', 'passive-lyrics-tests.cjs', 'test-compatibility.cjs', 'playback-row-compatibility.cjs')) {
+if (-not $NativeOnly -and -not $WebViewSmoke) { foreach ($test in @('test-queue-off.cjs', 'test-modes.cjs', 'test-playlist-refresh.cjs', 'test-cover.cjs', 'cover-fallback-smoke.js', 'passive-lyrics-tests.cjs', 'test-compatibility.cjs', 'playback-row-compatibility.cjs')) {
     & node (Join-Path $PSScriptRoot $test) $testRoot
     if ($LASTEXITCODE -ne 0) { throw ('JavaScript regression failed: ' + $test) }
 } }
-$sources = @('Player.cs','Skin.cs','CoverWindow.cs','VolumeControls.cs','OfficialLyricsReader.cs','OfficialMcpLyricsClient.cs','SunoLyricsAuthorization.cs','ConnectedLyricsReader.cs')
+$sources = @('Player.cs','PlaylistRefresh.cs','LyricsConsentDialog.cs','LyricsTrack.cs','Skin.cs','CoverWindow.cs','VolumeControls.cs','OfficialLyricsReader.cs','OfficialMcpLyricsClient.cs','SunoLyricsAuthorization.cs','ConnectedLyricsReader.cs')
 foreach ($file in $sources + @('initial-library.json','build.ps1','app.manifest','SunoMini.ico','SunoMini.exe.config','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination $testRoot
 }

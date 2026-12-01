@@ -1,6 +1,6 @@
 # SunoMini の開発
 
-この手順は v0.7.13 のソースを対象にしています。以前の [検証記録](verification.json) は初回公開版 v0.6.0 のものです。
+この手順は v0.7.14 のソースを対象にしています。以前の [検証記録](verification.json) は初回公開版 v0.6.0 のものです。
 
 ## ビルド
 
@@ -36,6 +36,8 @@ WebView2 が実際に受け取ったテスト用の同期歌詞を OBS 向けの
 | ファイル | 役割 |
 | --- | --- |
 | `Player.cs` | 本体 UI、設定保存、Suno 連携、OBS 表示サーバー |
+| `PlaylistRefresh.cs` | 選択中のリストの読み直しと再生キューの更新 |
+| `LyricsTrack.cs`、`LyricsConsentDialog.cs` | 本体の歌詞状態、曲ごとの再取得、歌詞同期の許可画面 |
 | `Skin.cs` | カスタム UI と選択メニュー |
 | `CoverWindow.cs` | 歌詞カバーのウィンドウと操作 |
 | `VolumeControls.cs` | 音量操作の UI |

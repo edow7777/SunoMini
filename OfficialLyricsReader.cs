@@ -8,6 +8,8 @@ using Microsoft.Web.WebView2.Core;
 using Microsoft.Web.WebView2.WinForms;
 
 public sealed class OfficialLyricsReader : IDisposable {
+    internal enum Prompt { None, Cookies, GuestWelcome }
+
     readonly CoreWebView2Environment environment;
     readonly Func<string,CoreWebView2WebResourceResponseReceivedEventArgs,Task> onLyricsResponse;
     readonly Form page = new Form {
@@ -29,20 +31,40 @@ public sealed class OfficialLyricsReader : IDisposable {
     int publicLyricsGeneration;
     Task publicLyricsRead;
     bool disposed,loadInBackground,loadFailed,documentReady;
+    Prompt pendingPrompt;
 
     internal const string PublicLyricsScript=@"((id) => {
     if (location.origin !== 'https://suno.com' || location.pathname !== '/song/' + id ||
         document.querySelector('link[rel=canonical]')?.href !== location.origin + location.pathname) return null;
 
-    function visible(node) {
+    function visible(node, forPrompt = false) {
         for (; node; node = node.parentElement) {
             const style = getComputedStyle(node);
-            if (node.hidden || node.getAttribute('aria-hidden') === 'true' ||
+            if (node.hidden || !forPrompt && (node.hasAttribute('inert') || node.getAttribute('aria-hidden') === 'true') ||
                 style.display === 'none' || style.opacity === '0' ||
                 ['hidden', 'collapse'].includes(style.visibility)) return false;
         }
         return true;
     }
+    // Independent modal systems can hide one another from accessibility without hiding them visually.
+    // Use rendered dialogs only for the operator's page-opening action, never for reading text.
+    const dialogs = [...document.querySelectorAll('[role=dialog]')].filter(dialog => visible(dialog, true));
+    const cookies = dialogs.find(dialog => dialog.getAttribute('aria-modal') === 'true' &&
+        (dialog.id === 'cmp-first-layer' && dialog.getAttribute('aria-labelledby') === 'cmp-first-layer-title' &&
+         dialog.querySelector('#cmp-first-layer-btn-customize') && dialog.querySelector('#cmp-first-layer-btn-deny-all') ||
+         dialog.id === 'cmp-second-layer' && dialog.getAttribute('aria-labelledby') === 'cmp-second-layer-message' &&
+         dialog.querySelector('#cmp-second-layer-btn-save') && dialog.querySelector('#cmp-second-layer-btn-deny-all')));
+
+    // Public song pages may show a dismissible invitation before exposing the guest page.
+    const welcome = dialogs.find(dialog => {
+        const heading = document.getElementById(dialog.getAttribute('aria-labelledby'));
+        return heading && dialog.contains(heading) && /^Join .{1,100} on Suno$/i.test(heading.textContent.trim()) &&
+            dialog.innerText.includes('Like what you hear? Make your own music.') &&
+            [...dialog.querySelectorAll('button[aria-label=Close]')].some(button => visible(button, true));
+    });
+    if (cookies && (!welcome || visible(cookies) || !visible(welcome))) return 0;
+    if (welcome) return 1;
+
     // A shared WebView may be signed in. Only accept explicitly guest-visible text.
     const guest = [...document.querySelectorAll('button')].some(button =>
         /^(?:log in|sign in|ログイン|サインイン)$/i.test(button.textContent.trim()) && visible(button));
@@ -99,7 +121,7 @@ public sealed class OfficialLyricsReader : IDisposable {
         page.Controls.Add(loadError);
         page.FormClosing+=delegate(object sender,FormClosingEventArgs e) {
             if(!disposed&&e.CloseReason==CloseReason.UserClosing) {
-                e.Cancel=true;page.Hide();UpdateView();
+                e.Cancel=true;page.Hide();UpdateView(true);
             }
         };
     }
@@ -119,10 +141,10 @@ public sealed class OfficialLyricsReader : IDisposable {
         UpdateView();
     }
 
-    void UpdateView() {
+    void UpdateView(bool checkPromptOnClose=false) {
         if(target!=null&&(loadInBackground||page.Visible)) {
             if(view==null&&!loadFailed)OpenView(target);
-            else TryReadPublicLyrics();
+            else TryReadPublicLyrics(checkPromptOnClose);
         } else if(view!=null||loadFailed)ResetView();
     }
 
@@ -130,14 +152,40 @@ public sealed class OfficialLyricsReader : IDisposable {
         return !disposed&&loadInBackground&&canonicalSongId!=null&&target==canonicalSongId?publicLyrics:null;
     }
 
+    internal Prompt PromptFor(string canonicalSongId) {
+        return !disposed&&loadInBackground&&target==canonicalSongId?pendingPrompt:Prompt.None;
+    }
+
+    public void RetryBackground(string canonicalSongId) {
+        if(disposed||canonicalSongId==null)return;
+        if(target!=canonicalSongId) {
+            Follow(canonicalSongId,true);
+            return;
+        }
+        ResetView();
+        loadInBackground=true;
+        UpdateView();
+    }
+
+    public bool IsReadingFor(string canonicalSongId) {
+        return !disposed&&target==canonicalSongId&&loadInBackground&&!loadFailed&&
+            (!documentReady||publicLyricsRead==null||!publicLyricsRead.IsCompleted);
+    }
+
+    public bool LoadFailedFor(string canonicalSongId) {
+        return !disposed&&target==canonicalSongId&&loadFailed;
+    }
+
     void ClearPublicLyrics() {
         publicLyricsGeneration++;
         publicLyricsRead=null;
         publicLyrics=null;
+        pendingPrompt=Prompt.None;
     }
 
-    void TryReadPublicLyrics() {
-        if(!loadInBackground||!documentReady||publicLyricsRead!=null||view==null)return;
+    void TryReadPublicLyrics(bool checkPromptOnClose=false) {
+        if(!loadInBackground||!documentReady||view==null)return;
+        if(publicLyricsRead!=null&&(!publicLyricsRead.IsCompleted||pendingPrompt==Prompt.None||!page.Visible&&!checkPromptOnClose))return;
         publicLyricsRead=ReadPublicLyrics(view,target,publicLyricsGeneration);
     }
 
@@ -148,15 +196,17 @@ public sealed class OfficialLyricsReader : IDisposable {
         try {
             // Give the site's account controls time to settle before accepting guest text.
             await Task.Delay(1000);
-            for(int attempt=0;attempt<12&&isCurrent();attempt++) {
+            for(int attempt=0;attempt<24&&isCurrent();attempt++) {
                 string result=await owner.CoreWebView2.ExecuteScriptAsync(script);
                 if(!isCurrent())return;
+                pendingPrompt=result=="0"?Prompt.Cookies:result=="1"?Prompt.GuestWelcome:Prompt.None;
+                if(pendingPrompt!=Prompt.None)return;
                 if(result!="null") {
                     string words=serializer.Deserialize<string>(result);
                     if(!String.IsNullOrWhiteSpace(words)&&words.Length<=20000)publicLyrics=words;
                     return;
                 }
-                await Task.Delay(500);
+                await Task.Delay(750);
             }
         } catch(Exception) {System.Diagnostics.Trace.WriteLine("Suno could not read the public Lyrics panel.");}
     }
@@ -204,6 +254,11 @@ public sealed class OfficialLyricsReader : IDisposable {
                     documentReady=false;
                     ClearPublicLyrics();
                 }
+            };
+            core.DOMContentLoaded+=delegate(object sender,CoreWebView2DOMContentLoadedEventArgs e) {
+                if(songNavigation!=e.NavigationId||disposed||view!=reader||!String.Equals(core.Source,url,StringComparison.Ordinal))return;
+                documentReady=true;
+                TryReadPublicLyrics();
             };
             core.NavigationCompleted+=delegate(object sender,CoreWebView2NavigationCompletedEventArgs e) {
                 ulong failedNavigation=e.NavigationId;
@@ -255,7 +310,11 @@ public sealed class OfficialLyricsReader : IDisposable {
 
     public void ShowPage(string canonicalSongId,IWin32Window owner) {
         if(disposed||canonicalSongId==null)return;
-        if(!page.Visible)page.Show(owner);
+        if(!page.Visible) {
+            page.Show(owner);
+            if(publicLyricsRead!=null&&publicLyricsRead.IsCompleted&&publicLyrics==null&&pendingPrompt==Prompt.None)
+                publicLyricsRead=null;
+        }
         Follow(canonicalSongId,loadInBackground&&canonicalSongId==target);
         if(page.WindowState==FormWindowState.Minimized)page.WindowState=FormWindowState.Normal;
         page.Activate();

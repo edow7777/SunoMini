@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Drawing;
 using System.IO;
 using System.Threading.Tasks;
@@ -74,7 +74,7 @@ public sealed class CoverWindow : Form {
         docking.Click+=delegate{if(DockRequested!=null)DockRequested();};
         suno.Text="公式の歌詞を開く";suno.AccessibleName=suno.Text;suno.BackColor=Skin.Surface;suno.ForeColor=Skin.Ink;
         suno.Click+=delegate{if(SunoRequested!=null)SunoRequested();};
-        tips.SetToolTip(suno,"再生中の曲をSUNO公式ページで開きます。許可は本体の「歌詞設定」で変更できます。");
+        tips.SetToolTip(suno,"再生中の曲をSUNO公式ページで開きます。許可は本体の「歌詞同期」で変更できます。");
         transport.Controls.Add(suno);
         toolbar.Resize+=delegate{ArrangeControls();};
         visual.Dock=DockStyle.Fill;visual.DefaultBackgroundColor=Skin.Background;visual.TabIndex=1;
@@ -162,9 +162,9 @@ public sealed class CoverWindow : Form {
         updating=true;try{lyrics.Checked=showLyrics;lyrics.Text=showLyrics?"歌詞 ON":"歌詞 OFF";}finally{updating=false;}
     }
     public void UpdateLyricsAvailability(bool? allowed,bool hasCurrentSong) {
-        lyrics.Enabled=allowed!=false;
+        lyrics.Enabled=true;
         suno.Enabled=allowed==true&&hasCurrentSong;
-        string lyricsHint=allowed==false?"本体の「歌詞設定」で歌詞の利用を許可できます":"歌詞の表示をオン・オフ";
+        string lyricsHint=allowed==false?"クリックして歌詞の利用方法を選択":"歌詞の表示をオン・オフ";
         if(lyrics.AccessibleName!=lyricsHint) {
             lyrics.AccessibleName=lyricsHint;
             tips.SetToolTip(lyrics,lyricsHint);

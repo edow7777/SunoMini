@@ -38,6 +38,25 @@ static class ConnectedLyricsReaderTests {
         reader.Find(first);requests[5].SetResult(new McpLyricFetch("processing"));
         Check(reader.Find(first)==null&&requests.Count==6,"processing backs off");
         reader.Clear();
-        Console.WriteLine("PASS track changes, revocation, terminal negative cache and backoff");
+        const string baseline="line",latest="updated";
+        reader.Find(first);
+        requests[6].SetResult(new McpLyricFetch("complete",Words(first)));
+        int revision=reader.RevisionFor(first);
+        reader.Retry(first);
+        Check(requests.Count==8&&reader.Find(first)[0].text==baseline&&reader.Status=="processing",
+            "retry starts fresh without removing the current track's accepted lines");
+        requests[7].SetResult(new McpLyricFetch("unavailable"));
+        Check(reader.Find(first)[0].text==baseline&&reader.RevisionFor(first)==revision&&reader.Status=="unavailable",
+            "an empty retry preserves the current timing and reports the miss");
+        reader.Retry(first);
+        requests[8].SetResult(new McpLyricFetch("complete",Words(first).Replace(baseline,latest)));
+        Check(reader.Find(first)[0].text==latest&&reader.RevisionFor(first)>revision&&reader.Status=="complete",
+            "fresh same-song timing replaces the old result");
+        reader.Retry(first);
+        reader.Find(second);
+        requests[9].SetResult(new McpLyricFetch("complete",Words(first).Replace(baseline,"late")));
+        Check(tokens[9].IsCancellationRequested&&reader.Find(first)[0].text==latest,
+            "a late same-song retry cannot overwrite that track after a song change");
+        Console.WriteLine("PASS track changes, revocation, terminal negative cache, backoff and same-song retry retention");
     }
 }
