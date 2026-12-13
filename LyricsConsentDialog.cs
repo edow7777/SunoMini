@@ -35,9 +35,9 @@ public partial class PlayerForm {
             dialog.ClientSize=new Size(560,440);dialog.BackColor=background;dialog.ForeColor=ForeColor;
             var heading=new Label {Text="歌詞の使い方を選んでください",Bounds=new Rectangle(20,16,520,27)};
             var connect=new Button {Text=lyricsAuthorization.IsConnected&&!CurrentLyricsConnectionNeedsAttention?"接続済みのSunoで動く歌詞を使う":CurrentLyricsConnectionNeedsAttention?"Sunoに再接続して動く歌詞を使う":"Sunoに接続して動く歌詞を使う",DialogResult=DialogResult.OK,Bounds=new Rectangle(20,50,520,40)};
-            var scope=new Label {Text="Sunoが求める場合は、追加権限「visuals」も許可して接続します。対応曲では歌に合わせて歌詞が切り替わります。\r\nAPI利用、ライブラリ・プロフィールの読み取り、接続の維持を許可します。SunoMiniでの用途は歌詞の取得です。",Bounds=new Rectangle(28,96,505,88)};
+            var scope=new Label {Text="自分のアカウントで読める時刻付き歌詞もSunoから取得します。\r\nAPI利用、ライブラリ・プロフィールの読み取り、接続の維持を許可します。Sunoが求める場合は追加権限「visuals」も許可します。",Bounds=new Rectangle(28,96,505,88)};
             var local=new Button {Text=lyricsAuthorization.HasStoredGrant||lyricsAuthorization.IsConnected?"接続を解除して歌詞を表示する":"接続せずに歌詞を表示する",DialogResult=DialogResult.Yes,Bounds=new Rectangle(20,190,520,40)};
-            var localNote=new Label {Text="取得できた歌詞を全文表示します。PCやSuno公式画面に時刻付き歌詞がある曲は、歌に合わせて表示します。",Bounds=new Rectangle(28,237,505,65)};
+            var localNote=new Label {Text="選曲時に同期歌詞を自動で確認します。PCや同梱データに時刻がない曲は内蔵のSuno画面から問い合わせ、本文だけ届いたときは全文を表示します。",Bounds=new Rectangle(28,237,505,65)};
             var state=new Label {Text=CurrentLyricsConnectionNeedsAttention?"現在: Sunoへの再接続が必要です":lyricsAuthorization.IsConnected?(lyricsAuthorization.AllowsProviderVisuals?"現在: Suno接続済み（visuals を許可）":"現在: Suno接続済み"):
                 lyricsAuthorization.HasStoredGrant?"現在: Sunoへの再接続が必要です":settings.officialLyricsConsent==true?"現在: Suno未接続で歌詞を利用":"カバーの歌詞表示は設定後に切り替えられます。",Bounds=new Rectangle(20,310,520,38),ForeColor=muted};
             if(!enableDisplay&&!settings.lyricsEnabled)state.Text+="  歌詞表示はOFFです。本体の「歌詞を表示」でオンにできます。";

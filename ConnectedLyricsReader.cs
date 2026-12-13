@@ -79,7 +79,7 @@ internal sealed class ConnectedLyricsReader {
                 }
                 if(lines!=null)finished[id]=new Result(lines,++revision);
                 else if(previous==null)finished[id]=new Result(null,0);
-            } else if(Status=="unauthorized"||Status=="insufficient-scope"||Status=="error")retryAt=long.MaxValue;
+            } else if(Status=="unauthorized"||Status=="insufficient-scope"||Status=="not-found"||Status=="error")retryAt=long.MaxValue;
             else ScheduleRetry();
         } catch(OperationCanceledException) {
             if(owner==request) {Status="transient";ScheduleRetry();}

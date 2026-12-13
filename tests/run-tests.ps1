@@ -2,10 +2,10 @@ param([string]$OutputDirectory,[switch]$NativeOnly,[switch]$WebViewSmoke)
 $ErrorActionPreference = 'Stop'
 $repoRoot = Split-Path -Parent $PSScriptRoot
 $compiler = Join-Path $env:WINDIR 'Microsoft.NET\Framework64\v4.0.30319\csc.exe'
-$nativeTests = @('SharedStartupTests', 'SampleLibraryTests', 'UiCheck', 'WindowsSmokeTests', 'DockedControlsTests', 'WindowLayoutTests', 'QueueUiTests', 'LyricsResponseTests', 'LyricsObservationTests', 'LyricsConsentTests', 'DiagnosticsStateTests', 'ObsOutputTests', 'SunoTabTests', 'CoverFadeTests')
+$nativeTests = @('SharedStartupTests', 'SampleLibraryTests', 'UiCheck', 'WindowsSmokeTests', 'DockedControlsTests', 'WindowLayoutTests', 'QueueUiTests', 'LyricsResponseTests', 'LyricsObservationTests', 'LyricsConsentTests', 'DiagnosticsStateTests', 'ObsOutputTests', 'SunoTabTests', 'LyricsCardWindowTests', 'CoverFadeTests')
 if (-not (Test-Path -LiteralPath $compiler)) { throw '.NET Framework compiler was not found.' }
-if ($WebViewSmoke) { $nativeTests = @('LyricsWebViewSmokeTest') }
-$internalTests = @('CoverFadeTests','OfficialMcpLyricsTransportTests','SunoLyricsAuthorizationTests','ConnectedLyricsReaderTests')
+if ($WebViewSmoke) { $nativeTests = @('LyricsWebViewSmokeTest','LyricsCardTests') }
+$internalTests = @('LyricsCardWindowTests','CoverFadeTests','OfficialMcpLyricsTransportTests','SunoLyricsAuthorizationTests','ConnectedLyricsReaderTests','LyricsCardTests')
 if (-not $WebViewSmoke) { $nativeTests += @('OfficialMcpLyricsTransportTests','SunoLyricsAuthorizationTests','ConnectedLyricsReaderTests') }
 if (-not $NativeOnly -and -not $WebViewSmoke) { Get-Command node -ErrorAction Stop | Out-Null }
 if (-not $OutputDirectory) {
@@ -16,11 +16,11 @@ if ((Test-Path -LiteralPath $testRoot) -and (Get-ChildItem -LiteralPath $testRoo
     throw 'The output directory must be empty to keep the tests isolated.'
 }
 New-Item -ItemType Directory -Path $testRoot -Force | Out-Null
-if (-not $NativeOnly -and -not $WebViewSmoke) { foreach ($test in @('test-queue-off.cjs', 'test-modes.cjs', 'test-playlist-refresh.cjs', 'test-cover.cjs', 'cover-fallback-smoke.js', 'passive-lyrics-tests.cjs', 'test-compatibility.cjs', 'playback-row-compatibility.cjs')) {
+if (-not $NativeOnly -and -not $WebViewSmoke) { foreach ($test in @('test-queue-off.cjs', 'test-modes.cjs', 'test-playlist-refresh.cjs', 'test-cover.cjs', 'cover-fallback-smoke.js', 'passive-lyrics-tests.cjs', 'auto-lyrics.cjs', 'test-compatibility.cjs', 'playback-row-compatibility.cjs')) {
     & node (Join-Path $PSScriptRoot $test) $testRoot
     if ($LASTEXITCODE -ne 0) { throw ('JavaScript regression failed: ' + $test) }
 } }
-$sources = @('Player.cs','PlaylistRefresh.cs','LyricsConsentDialog.cs','LyricsTrack.cs','Skin.cs','CoverWindow.cs','VolumeControls.cs','OfficialLyricsReader.cs','OfficialMcpLyricsClient.cs','SunoLyricsAuthorization.cs','ConnectedLyricsReader.cs')
+$sources = @('Player.cs','PlaylistRefresh.cs','LyricsConsentDialog.cs','LyricsTrack.cs','LyricsCardWindow.cs','Skin.cs','CoverWindow.cs','VolumeControls.cs','OfficialLyricsReader.cs','OfficialMcpLyricsClient.cs','SunoLyricsAuthorization.cs','ConnectedLyricsReader.cs','WebViewProcessLoopback.cs')
 foreach ($file in $sources + @('initial-library.json','build.ps1','app.manifest','SunoMini.ico','SunoMini.exe.config','Microsoft.Web.WebView2.Core.dll','Microsoft.Web.WebView2.WinForms.dll','WebView2Loader.dll')) {
     Copy-Item -LiteralPath (Join-Path $repoRoot $file) -Destination $testRoot
 }
@@ -38,7 +38,7 @@ try {
     & (Join-Path $testRoot 'build.ps1')
     foreach ($test in $nativeTests) {
         if ($test -in $internalTests) {
-            & $compiler /nologo /utf8output /target:exe /platform:x64 "/main:$test" "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:System.Net.Http.dll /reference:System.Security.dll /reference:Microsoft.Web.WebView2.Core.dll /reference:Microsoft.Web.WebView2.WinForms.dll "$test.cs" @sources
+            & $compiler /nologo /utf8output /target:exe /platform:x64 "/main:$test" "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:System.Net.Http.dll /reference:System.Security.dll /reference:System.Management.dll /reference:Microsoft.Web.WebView2.Core.dll /reference:Microsoft.Web.WebView2.WinForms.dll "$test.cs" @sources
         } elseif ($WebViewSmoke) {
             & $compiler /nologo /utf8output /target:exe /platform:x64 "/out:$test.exe" /reference:System.dll /reference:System.Core.dll /reference:System.Drawing.dll /reference:System.Windows.Forms.dll /reference:System.Web.Extensions.dll /reference:Microsoft.Web.WebView2.Core.dll /reference:Microsoft.Web.WebView2.WinForms.dll /reference:SunoMini.exe "$test.cs"
         } else {
@@ -47,9 +47,14 @@ try {
         if ($LASTEXITCODE -ne 0) { throw ('Native control test build failed: ' + $test) }
         $stdout = Join-Path $testRoot ($test + '.stdout.log')
         $stderr = Join-Path $testRoot ($test + '.stderr.log')
-        $testArgument = if ($test -eq 'SunoLyricsAuthorizationTests') { 'oauth-test-data' } else { 'ui-qa.json' }
+        $testArgument = switch ($test) {
+            'SunoLyricsAuthorizationTests' { 'oauth-test-data' }
+            'LyricsCardTests' { 'lyrics-card-fixture' }
+            'LyricsCardWindowTests' { '.' }
+            default { 'ui-qa.json' }
+        }
         $nativeCheck = Start-Process -FilePath (Join-Path $testRoot ($test + '.exe')) -ArgumentList $testArgument -WorkingDirectory $testRoot -WindowStyle Hidden -RedirectStandardOutput $stdout -RedirectStandardError $stderr -PassThru
-        $timeout = if ($WebViewSmoke) { 45000 } else { 30000 }
+        $timeout = if ($WebViewSmoke) { 75000 } else { 30000 }
         if (-not $nativeCheck.WaitForExit($timeout)) { throw ('Native control test timed out: ' + $test + '. See ' + $testRoot) }
         $nativeCheck.WaitForExit()
         if ($nativeCheck.ExitCode -ne 0) {

@@ -54,13 +54,16 @@ if(require.main===module)(async()=>{
     const media = cover.state.track.media;
     const lines = media.lines;
     media.lines = [];
-    for (const status of ['waiting', 'auth', 'forbidden', 'rate-limited', 'error', 'unavailable']) {
+    for (const status of ['waiting', 'auth', 'forbidden', 'rate-limited', 'error', 'unavailable', 'mcp-not-found', 'mcp-unavailable']) {
       media.lyricsStatus = status;
       await cover.poll();
       assert.equal(cover.elements.current.textContent, '');
       assert.equal(cover.elements.message.textContent.length > 0, hash === '#player', status);
       if (hash === '#player' && status === 'waiting') {
         assert.match(cover.elements.message.textContent, /公式の歌詞を開く/);
+      }
+      if (hash === '#player' && status === 'mcp-not-found') {
+        assert.equal(cover.elements.message.textContent, '現在のSuno接続ではこの曲の同期時刻を取得できませんでした');
       }
       assert.equal(cover.elements.title.textContent, 'Track');
       assert.equal(cover.video.src, media.video);
@@ -78,7 +81,7 @@ if(require.main===module)(async()=>{
     const {track} = fallback.state;
     const media = track.media;
     const words = 'First line\n\nSecond line';
-    Object.assign(media, {lines: [], lyricsStatus: 'unavailable', publicLyrics: words});
+    Object.assign(media, {lines: [], lyricsStatus: 'mcp-not-found', publicLyrics: words});
     await fallback.poll();
     assert.equal(fallback.elements['public-lyrics'].hidden, false);
     assert.equal(fallback.elements['public-lyrics-text'].textContent, words);
@@ -173,26 +176,30 @@ if(require.main===module)(async()=>{
   assert.equal(bounded.elements.time.textContent,'0:50');
   assert.equal(bounded.pending,0);
   checks.push('seek and pause update immediately while disconnect cancels scheduling during the stale-card grace period');
-  const localLrc=await harness();
-  const track=localLrc.state.track;
-  Object.assign(track,{position:6,playing:false});
-  Object.assign(track.media,{lyricsSource:'local-lrc',lines:[
-    {text:'Previous cue',start:1,end:null},{text:'Original',start:2,end:null},
-    {text:'',start:8,end:null},{text:'Next cue',start:9,end:null}
-  ]});
-  const cueTexts=()=>['previous','current','next'].map(id=>localLrc.elements[id].textContent);
-  await localLrc.poll();
-  assert.deepEqual(cueTexts(),['Previous cue','Original','']);
-  assert.equal(localLrc.elements.message.textContent,'');
-  track.media.lines=track.media.lines.map(line=>line.text==='Original'?{...line,text:'Edited'}:line);
-  await localLrc.poll();
-  assert.deepEqual(cueTexts(),['Previous cue','Edited','']);
-  track.position=8.5;await localLrc.poll();
-  assert.deepEqual(cueTexts(),['','','']);
-  assert.equal(localLrc.elements.message.textContent,'');
-  track.position=6;await localLrc.poll();
-  assert.deepEqual(cueTexts(),['Previous cue','Edited','']);
-  checks.push('paused LRC replacements refresh visible cues and a timed blank clears all lyric context');
+  for (const lyricsSource of ['local-lrc', 'shared-lrc']) {
+    const cover = await harness('#player');
+    const {track} = cover.state;
+    Object.assign(track, {position:6, playing:false});
+    Object.assign(track.media, {lyricsSource, lines:[
+      {text:'Previous cue',start:1,end:null},{text:'Original',start:2,end:null},
+      {text:'',start:8,end:null},{text:'Next cue',start:9,end:null}
+    ]});
+    const cueTexts = () => ['previous','current','next'].map(id => cover.elements[id].textContent);
+    await cover.poll();
+    assert.deepEqual(cueTexts(), ['Previous cue','Original','']);
+    assert.equal(cover.elements.message.textContent, '');
+    track.media.lines = track.media.lines.map(line => line.text === 'Original' ? {...line,text:'Edited'} : line);
+    await cover.poll();
+    assert.deepEqual(cueTexts(), ['Previous cue','Edited','']);
+    track.position = 8.5;
+    await cover.poll();
+    assert.deepEqual(cueTexts(), ['', '', '']);
+    assert.equal(cover.elements.message.textContent, '');
+    track.position = 6;
+    await cover.poll();
+    assert.deepEqual(cueTexts(), ['Previous cue','Edited','']);
+    checks.push(lyricsSource + ' preserves paused cues and timed blanks without fabricating an instrumental gap');
+  }
   const moving=await harness();
   for(let t=500;t<=20000;t+=500){if(t===1000||t===6000)moving.resize();moving.tick(t,true,true);}assert.equal(moving.replacements,0);checks.push('normal frames and looping survive resize without reloading');
   const frozen=await harness();frozen.tick(500,true,true);frozen.resize();

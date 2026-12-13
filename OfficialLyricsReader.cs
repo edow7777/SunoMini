@@ -9,9 +9,11 @@ using Microsoft.Web.WebView2.WinForms;
 
 public sealed class OfficialLyricsReader : IDisposable {
     internal enum Prompt { None, Cookies, GuestWelcome }
+    const string PublicProfileName="SunoMiniPublicLyrics";
 
     readonly CoreWebView2Environment environment;
     readonly Func<string,CoreWebView2WebResourceResponseReceivedEventArgs,Task> onLyricsResponse;
+    readonly Func<bool> mayDismissGuestWelcome;
     readonly Form page = new Form {
         Text = "Suno",
         ClientSize = new Size(900,680),
@@ -26,14 +28,19 @@ public sealed class OfficialLyricsReader : IDisposable {
     };
     readonly HashSet<CoreWebView2WebResourceResponseReceivedEventArgs> delivering =
         new HashSet<CoreWebView2WebResourceResponseReceivedEventArgs>();
-    WebView2 view;
+    WebView2 view,publicView;
     string target,publicLyrics;
     int publicLyricsGeneration;
     Task publicLyricsRead;
-    bool disposed,loadInBackground,loadFailed,documentReady;
+    Task<string> dismissingWelcome;
+    bool disposed,loadInBackground,loadFailed,publicLoadFailed,documentReady,separatePublicProfile,showPublicPage;
+    bool attemptedWelcomeDismissal;
     Prompt pendingPrompt;
 
-    internal const string PublicLyricsScript=@"((id) => {
+    WebView2 PublicSource {get {return separatePublicProfile?publicView:view;}}
+    bool PublicPageShown {get {return page.Visible&&showPublicPage&&separatePublicProfile;}}
+
+    internal const string PublicLyricsScript=@"((id, dismissWelcome) => {
     if (location.origin !== 'https://suno.com' || location.pathname !== '/song/' + id ||
         document.querySelector('link[rel=canonical]')?.href !== location.origin + location.pathname) return null;
 
@@ -47,7 +54,7 @@ public sealed class OfficialLyricsReader : IDisposable {
         return true;
     }
     // Independent modal systems can hide one another from accessibility without hiding them visually.
-    // Use rendered dialogs only for the operator's page-opening action, never for reading text.
+    // Rendered modal detection does not grant permission to read covered text.
     const dialogs = [...document.querySelectorAll('[role=dialog]')].filter(dialog => visible(dialog, true));
     const cookies = dialogs.find(dialog => dialog.getAttribute('aria-modal') === 'true' &&
         (dialog.id === 'cmp-first-layer' && dialog.getAttribute('aria-labelledby') === 'cmp-first-layer-title' &&
@@ -63,24 +70,44 @@ public sealed class OfficialLyricsReader : IDisposable {
             [...dialog.querySelectorAll('button[aria-label=Close]')].some(button => visible(button, true));
     });
     if (cookies && (!welcome || visible(cookies) || !visible(welcome))) return 0;
-    if (welcome) return 1;
+    if (welcome) {
+        if (dismissWelcome && !cookies && dialogs.length === 1 && visible(welcome)) {
+            const close = [...welcome.querySelectorAll('button[aria-label=Close]')]
+                .filter(button => visible(button) && !button.disabled && button.getAttribute('aria-disabled') !== 'true' && !button.form);
+            if (close.length === 1 && welcome.querySelectorAll('button[aria-label=Close]').length === 1) {
+                close[0].click();
+                return 3;
+            }
+        }
+        return 1;
+    }
 
     // A shared WebView may be signed in. Only accept explicitly guest-visible text.
     const guest = [...document.querySelectorAll('button')].some(button =>
         /^(?:log in|sign in|ログイン|サインイン)$/i.test(button.textContent.trim()) && visible(button));
-    if (!guest) return null;
+    // Account-only text is never read from this document.
+    if (!guest) return 2;
 
     const tabs = [...document.querySelectorAll('button[role=tab][aria-selected=true]')]
         .filter(tab => ['Lyrics', '歌詞'].includes(tab.textContent.trim()) && visible(tab));
-    if (tabs.length !== 1) return null;
-    const panel = tabs[0].closest('[role=tablist]')?.nextElementSibling?.firstElementChild;
-    if (!panel || !visible(panel)) return null;
-    const fields = [...panel.querySelectorAll('section p.whitespace-pre-wrap')].filter(node =>
-        visible(node) && !node.closest('[contenteditable]:not([contenteditable=false])'));
+    let fields = [];
+    if (tabs.length === 1) {
+        const panel = tabs[0].closest('[role=tablist]')?.nextElementSibling?.firstElementChild;
+        if (!panel || !visible(panel)) return null;
+        fields = [...panel.querySelectorAll('section p.whitespace-pre-wrap')];
+    } else if (tabs.length === 0) {
+        // The responsive card uses an H3 in a header DIV and a sibling P directly under SECTION.
+        const cards = [...document.querySelectorAll('section')].filter(section => visible(section) &&
+            [...section.children].some(header => header.tagName === 'DIV' &&
+                [...header.children].some(h => h.tagName === 'H3' && ['Lyrics', '歌詞'].includes(h.textContent.trim()) && visible(h))));
+        if (cards.length !== 1) return null;
+        fields = [...cards[0].children].filter(node => node.matches('p.whitespace-pre-wrap'));
+    } else return null;
+    fields = fields.filter(node => visible(node) && !node.closest('[contenteditable]:not([contenteditable=false])'));
     if (fields.length !== 1) return null;
-    const lyrics = fields[0].innerText.replace(/\r\n?/g, '\n').trim();
-    if (!lyrics || lyrics.length > 20000 || !lyrics.split('\n').some(line =>
-        line.replace(/^\s*(?:\[[^\]\n]+\]\s*)+/, '').trim())) return '';
+    // Do not consume hidden descendants or editable controls embedded inside a visible field.
+    if (fields[0].querySelector('[contenteditable]:not([contenteditable=false])') ||
+        [...fields[0].querySelectorAll('*')].some(node => !visible(node) && (node.textContent || '').trim())) return null;
 
     // Read the publication flag only. The lyric text always comes from the visible panel.
     const flags = [];
@@ -106,17 +133,40 @@ public sealed class OfficialLyricsReader : IDisposable {
         try { findClip(JSON.parse(line.slice(line.indexOf(':') + 1))); } catch {}
     }
     if (!flags.length) return null;
-    return flags.every(Boolean) ? lyrics : '';
+    if (!flags.every(Boolean)) return '';
+    const buttons = [...fields[0].querySelectorAll('button')].filter(button => visible(button));
+    if (buttons.length > 1) return null;
+    if (buttons.length === 1 && /^\.{3}\s*More$/i.test(buttons[0].innerText.trim())) {
+        buttons[0].click();
+        return null; // Wait for the public card to expand before reading it.
+    }
+    let lyrics = fields[0].innerText.replace(/\r\n?/g, '\n').trim();
+    if (buttons.length === 1) {
+        const label = buttons[0].innerText.trim();
+        if (!/^(?:\.{3}\s*)?Less$/i.test(label) || !lyrics.endsWith(label)) return null;
+        lyrics = lyrics.slice(0, -label.length).trimEnd();
+    }
+    if (!lyrics || lyrics.length > 20000 || !lyrics.split('\n').some(line =>
+        line.replace(/^\s*(?:\[[^\]\n]+\]\s*)+/, '').trim())) return '';
+    return lyrics;
 })";
 
-    public OfficialLyricsReader(CoreWebView2Environment environment,Func<string,CoreWebView2WebResourceResponseReceivedEventArgs,Task> onLyricsResponse) {
+    public OfficialLyricsReader(CoreWebView2Environment environment,Func<string,CoreWebView2WebResourceResponseReceivedEventArgs,Task> onLyricsResponse)
+        : this(environment,onLyricsResponse,null) {}
+
+    internal OfficialLyricsReader(CoreWebView2Environment environment,Func<string,CoreWebView2WebResourceResponseReceivedEventArgs,Task> onLyricsResponse,
+        Func<bool> mayDismissGuestWelcome) {
         if(environment==null)throw new ArgumentNullException("environment");
         if(onLyricsResponse==null)throw new ArgumentNullException("onLyricsResponse");
         this.environment=environment;
         this.onLyricsResponse=onLyricsResponse;
+        this.mayDismissGuestWelcome=mayDismissGuestWelcome;
         loadError.Controls.Add(new Label{Text="Sunoの曲ページを開けませんでした。",AutoSize=true});
         var retry=new Button{Text="再読み込み",AutoSize=true};
-        retry.Click+=delegate {if(!disposed&&target!=null&&view==null)OpenView(target);};
+        retry.Click+=delegate {
+            bool isolated=PublicPageShown;
+            if(!disposed&&target!=null&&ViewFor(isolated)==null)OpenView(target,isolated);
+        };
         loadError.Controls.Add(retry);
         page.Controls.Add(loadError);
         page.FormClosing+=delegate(object sender,FormClosingEventArgs e) {
@@ -142,10 +192,37 @@ public sealed class OfficialLyricsReader : IDisposable {
     }
 
     void UpdateView(bool checkPromptOnClose=false) {
-        if(target!=null&&(loadInBackground||page.Visible)) {
-            if(view==null&&!loadFailed)OpenView(target);
-            else TryReadPublicLyrics(checkPromptOnClose);
-        } else if(view!=null||loadFailed)ResetView();
+        UpdateBrowser(false,target!=null&&(loadInBackground||page.Visible&&!PublicPageShown));
+        UpdateBrowser(true,target!=null&&separatePublicProfile&&(loadInBackground||PublicPageShown));
+        PresentView();
+        TryReadPublicLyrics(checkPromptOnClose);
+    }
+
+    WebView2 ViewFor(bool isolated) {
+        return isolated?publicView:view;
+    }
+
+    void UpdateBrowser(bool isolated,bool needed) {
+        bool failed=isolated?publicLoadFailed:loadFailed;
+        if(needed) {
+            if(ViewFor(isolated)==null&&!failed)OpenView(target,isolated);
+        } else if(ViewFor(isolated)!=null||failed) {
+            CloseView(isolated);
+            if(isolated)publicLoadFailed=false;
+            else loadFailed=false;
+        }
+    }
+
+    void PresentView() {
+        bool isolated=PublicPageShown;
+        if(view!=null)view.Visible=!isolated;
+        if(publicView!=null)publicView.Visible=!page.Visible||isolated;
+        loadError.Visible=isolated?publicLoadFailed:loadFailed;
+        if(loadError.Visible)loadError.BringToFront();
+        else {
+            var shown=ViewFor(isolated);
+            if(shown!=null)shown.BringToFront();
+        }
     }
 
     public string PublicLyricsFor(string canonicalSongId) {
@@ -168,12 +245,12 @@ public sealed class OfficialLyricsReader : IDisposable {
     }
 
     public bool IsReadingFor(string canonicalSongId) {
-        return !disposed&&target==canonicalSongId&&loadInBackground&&!loadFailed&&
+        return !disposed&&target==canonicalSongId&&loadInBackground&&!(separatePublicProfile?publicLoadFailed:loadFailed)&&
             (!documentReady||publicLyricsRead==null||!publicLyricsRead.IsCompleted);
     }
 
     public bool LoadFailedFor(string canonicalSongId) {
-        return !disposed&&target==canonicalSongId&&loadFailed;
+        return !disposed&&target==canonicalSongId&&loadFailed&&(!separatePublicProfile||publicLoadFailed);
     }
 
     void ClearPublicLyrics() {
@@ -184,26 +261,67 @@ public sealed class OfficialLyricsReader : IDisposable {
     }
 
     void TryReadPublicLyrics(bool checkPromptOnClose=false) {
-        if(!loadInBackground||!documentReady||view==null)return;
-        if(publicLyricsRead!=null&&(!publicLyricsRead.IsCompleted||pendingPrompt==Prompt.None||!page.Visible&&!checkPromptOnClose))return;
-        publicLyricsRead=ReadPublicLyrics(view,target,publicLyricsGeneration);
+        var source=PublicSource;
+        if(!loadInBackground||!documentReady||source==null)return;
+        bool sourceShown=page.Visible&&source==ViewFor(PublicPageShown);
+        if(publicLyricsRead!=null&&(!publicLyricsRead.IsCompleted||pendingPrompt==Prompt.None||!sourceShown&&!checkPromptOnClose))return;
+        publicLyricsRead=ReadPublicLyrics(source,target,publicLyricsGeneration);
     }
 
     async Task ReadPublicLyrics(WebView2 owner,string id,int generation) {
         var serializer=new JavaScriptSerializer();
-        string script=PublicLyricsScript+"("+serializer.Serialize(id)+")";
-        Func<bool> isCurrent=()=>!disposed&&loadInBackground&&owner==view&&documentReady&&id==target&&generation==publicLyricsGeneration;
+        string arguments=PublicLyricsScript+"("+serializer.Serialize(id);
+        string script=arguments+",false)";
+        DateTime waitForWelcome=DateTime.MinValue;
+        Func<bool> isCurrent=()=>!disposed&&loadInBackground&&owner==PublicSource&&documentReady&&id==target&&generation==publicLyricsGeneration;
         try {
             // Give the site's account controls time to settle before accepting guest text.
             await Task.Delay(1000);
             for(int attempt=0;attempt<24&&isCurrent();attempt++) {
                 string result=await owner.CoreWebView2.ExecuteScriptAsync(script);
                 if(!isCurrent())return;
+                if(result=="1"&&attempt<23&&!page.Visible&&mayDismissGuestWelcome!=null&&mayDismissGuestWelcome()) {
+                    if(!separatePublicProfile) {
+                        UsePublicProfile();
+                        return;
+                    }
+                    if(!attemptedWelcomeDismissal) {
+                        attemptedWelcomeDismissal=true;
+                        var dismissal=owner.CoreWebView2.ExecuteScriptAsync(arguments+",true)");
+                        dismissingWelcome=dismissal;
+                        try {result=await dismissal;}
+                        catch(Exception) {result="1";}
+                        finally {if(dismissingWelcome==dismissal)dismissingWelcome=null;}
+                        if(!isCurrent())return;
+                        if(result=="3") {
+                            waitForWelcome=DateTime.UtcNow.AddSeconds(3);
+                            await Task.Delay(750);
+                            continue;
+                        }
+                        if(result=="null") {
+                            await Task.Delay(750);
+                            continue;
+                        }
+                    }
+                    if(result=="1"&&DateTime.UtcNow<waitForWelcome) {
+                        await Task.Delay(750);
+                        continue;
+                    }
+                }
                 pendingPrompt=result=="0"?Prompt.Cookies:result=="1"?Prompt.GuestWelcome:Prompt.None;
                 if(pendingPrompt!=Prompt.None)return;
-                if(result!="null") {
+                if(result=="2") {
+                    if(attempt>0&&!separatePublicProfile) {
+                        UsePublicProfile();
+                        return;
+                    }
+                } else if(result!="null") {
                     string words=serializer.Deserialize<string>(result);
                     if(!String.IsNullOrWhiteSpace(words)&&words.Length<=20000)publicLyrics=words;
+                    return;
+                } else if(attempt>=7&&!separatePublicProfile) {
+                    // The shared page can remain a shell or omit public-page markers.
+                    UsePublicProfile();
                     return;
                 }
                 await Task.Delay(750);
@@ -212,34 +330,58 @@ public sealed class OfficialLyricsReader : IDisposable {
     }
 
     void ResetView() {
-        CloseView();
-        loadFailed=false;
+        CloseView(false);
+        CloseView(true);
+        loadFailed=publicLoadFailed=false;
         loadError.Hide();
     }
 
-    void CloseView() {
+    void UsePublicProfile() {
+        separatePublicProfile=true;
         documentReady=false;
         ClearPublicLyrics();
-        delivering.Clear();
-        WebView2 old=view;
-        view=null;
+        UpdateView();
+    }
+
+    void CloseView(bool isolated) {
+        if(isolated==separatePublicProfile) {
+            documentReady=false;
+            attemptedWelcomeDismissal=false;
+            ClearPublicLyrics();
+        }
+        WebView2 old=ViewFor(isolated);
+        if(isolated)publicView=null;
+        else {
+            view=null;
+            delivering.Clear();
+        }
         if(old!=null)old.Dispose();
     }
 
-    async void OpenView(string id) {
+    async void OpenView(string id,bool isolated) {
         // Each target gets its own control so earlier visits to the same song cannot
         // contribute responses after a track change. The browser environment is shared.
         var reader=new WebView2{Dock=DockStyle.Fill};
-        view=reader;
+        if(isolated)publicView=reader;
+        else view=reader;
         try {
-            loadFailed=false;
-            loadError.Hide();
+            if(isolated)publicLoadFailed=false;
+            else loadFailed=false;
             page.Controls.Add(reader);
+            PresentView();
             // Create a native host handle without showing or activating the reader window.
             IntPtr host=reader.Handle;
-            await reader.EnsureCoreWebView2Async(environment);
-            if(disposed||view!=reader)return;
+            if(isolated) {
+                var options=environment.CreateCoreWebView2ControllerOptions();
+                options.ProfileName=PublicProfileName;
+                await reader.EnsureCoreWebView2Async(environment,options);
+            } else await reader.EnsureCoreWebView2Async(environment);
+            if(disposed||ViewFor(isolated)!=reader)return;
             var core=reader.CoreWebView2;
+            if(isolated&&!String.Equals(core.Profile.ProfileName,PublicProfileName,StringComparison.OrdinalIgnoreCase)) {
+                ShowLoadError(reader,true);
+                return;
+            }
             string url=SongPage(id);
             core.IsMuted=true;
             core.Settings.AreDevToolsEnabled=false;
@@ -251,25 +393,31 @@ public sealed class OfficialLyricsReader : IDisposable {
                 if(!String.Equals(e.Uri,url,StringComparison.Ordinal))e.Cancel=true;
                 else {
                     songNavigation=e.NavigationId;
-                    documentReady=false;
-                    ClearPublicLyrics();
+                    if(!isolated)delivering.Clear();
+                    if(reader==PublicSource) {
+                        documentReady=false;
+                        attemptedWelcomeDismissal=false;
+                        ClearPublicLyrics();
+                    }
                 }
             };
             core.DOMContentLoaded+=delegate(object sender,CoreWebView2DOMContentLoadedEventArgs e) {
-                if(songNavigation!=e.NavigationId||disposed||view!=reader||!String.Equals(core.Source,url,StringComparison.Ordinal))return;
+                if(songNavigation!=e.NavigationId||disposed||reader!=PublicSource||!String.Equals(core.Source,url,StringComparison.Ordinal))return;
                 documentReady=true;
                 TryReadPublicLyrics();
             };
             core.NavigationCompleted+=delegate(object sender,CoreWebView2NavigationCompletedEventArgs e) {
                 ulong failedNavigation=e.NavigationId;
-                if(songNavigation!=failedNavigation||disposed||view!=reader)return;
+                if(songNavigation!=failedNavigation||disposed||ViewFor(isolated)!=reader)return;
                 if(e.IsSuccess&&e.HttpStatusCode<400) {
-                    documentReady=true;
-                    TryReadPublicLyrics();
+                    if(reader==PublicSource) {
+                        documentReady=true;
+                        TryReadPublicLyrics();
+                    }
                     return;
                 }
                 page.BeginInvoke(new Action(delegate {
-                    if(songNavigation==failedNavigation)ShowLoadError(reader);
+                    if(songNavigation==failedNavigation)ShowLoadError(reader,isolated);
                 }));
             };
             core.FrameNavigationStarting+=delegate(object sender,CoreWebView2NavigationStartingEventArgs e) {
@@ -282,7 +430,7 @@ public sealed class OfficialLyricsReader : IDisposable {
                 e.State=CoreWebView2PermissionState.Deny;
                 e.Handled=true;
             };
-            core.WebResourceResponseReceived+=async delegate(object sender,CoreWebView2WebResourceResponseReceivedEventArgs e) {
+            if(!isolated)core.WebResourceResponseReceived+=async delegate(object sender,CoreWebView2WebResourceResponseReceivedEventArgs e) {
                 if(disposed||view!=reader||reader.IsDisposed||!String.Equals(core.Source,url,StringComparison.Ordinal)||LyricsResponse.SongId(e.Request.Uri)!=id)return;
                 delivering.Add(e);
                 try {await onLyricsResponse(id,e);}
@@ -291,15 +439,17 @@ public sealed class OfficialLyricsReader : IDisposable {
             };
             core.Navigate(url);
         } catch(Exception) {
-            ShowLoadError(reader);
+            ShowLoadError(reader,isolated);
         }
     }
 
-    void ShowLoadError(WebView2 reader) {
-        if(view!=reader||disposed)return;
-        CloseView();
-        loadFailed=true;
-        loadError.Show();
+    void ShowLoadError(WebView2 reader,bool isolated) {
+        if(ViewFor(isolated)!=reader||disposed)return;
+        CloseView(isolated);
+        if(isolated)publicLoadFailed=true;
+        else loadFailed=true;
+        if(!isolated&&!separatePublicProfile&&loadInBackground)UsePublicProfile();
+        else PresentView();
         System.Diagnostics.Trace.WriteLine("Suno lyric reader could not open the song page.");
     }
 
@@ -309,12 +459,26 @@ public sealed class OfficialLyricsReader : IDisposable {
     }
 
     public void ShowPage(string canonicalSongId,IWin32Window owner) {
-        if(disposed||canonicalSongId==null)return;
-        if(!page.Visible) {
-            page.Show(owner);
-            if(publicLyricsRead!=null&&publicLyricsRead.IsCompleted&&publicLyrics==null&&pendingPrompt==Prompt.None)
-                publicLyricsRead=null;
+        ShowPage(canonicalSongId,owner,false);
+    }
+
+    internal void ShowPublicPage(string canonicalSongId,IWin32Window owner) {
+        ShowPage(canonicalSongId,owner,true);
+    }
+
+    async void ShowPage(string canonicalSongId,IWin32Window owner,bool publicPage) {
+        var dismissal=dismissingWelcome;
+        if(dismissal!=null) {
+            string targetWhenRequested=target;
+            try {await dismissal;}
+            catch(Exception) {}
+            if(target!=targetWhenRequested)return;
         }
+        if(disposed||canonicalSongId==null)return;
+        showPublicPage=publicPage;
+        if(!page.Visible)page.Show(owner);
+        if(PublicSource==ViewFor(PublicPageShown)&&publicLyricsRead!=null&&publicLyricsRead.IsCompleted&&
+            publicLyrics==null&&pendingPrompt==Prompt.None)publicLyricsRead=null;
         Follow(canonicalSongId,loadInBackground&&canonicalSongId==target);
         if(page.WindowState==FormWindowState.Minimized)page.WindowState=FormWindowState.Normal;
         page.Activate();
@@ -324,7 +488,8 @@ public sealed class OfficialLyricsReader : IDisposable {
         if(disposed)return;
         disposed=true;
         target=null;
-        CloseView();
+        CloseView(false);
+        CloseView(true);
         page.Dispose();
     }
 }

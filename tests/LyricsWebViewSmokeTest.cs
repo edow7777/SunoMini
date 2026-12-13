@@ -2,6 +2,9 @@ using System;
 using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
+using System.Linq;
+using System.Net;
+using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
 using System.Threading.Tasks;
@@ -41,6 +44,10 @@ static class LyricsWebViewSmokeTest {
     const string LocalLine = "Local timing fixture";
     const string FallbackLine = "Fallback timing fixture";
     const string PublicLine = "Public lyric shown in the official panel";
+    const string OwnerDraft = "Owner draft visible only in the signed-in fixture";
+    const string IsolatedPublicLine = "Public lyric read from the isolated guest profile";
+    const string OwnerCookie = "fixture_owner_session";
+    const string GuestCookie = "fixture_guest_preference";
     const double Start = 1.25;
     const double End = 4.5;
     static readonly JavaScriptSerializer Json = new JavaScriptSerializer();
@@ -88,9 +95,16 @@ static class LyricsWebViewSmokeTest {
         Check(settings.officialLyricsConsent == null, "The test requires an undecided, fresh player.");
         var browser = Get<WebView2>(form, "web");
         int servedLyrics = 0;
+        bool offerTiming=true;
         var fixtureBody = Json.Serialize(new {
             clip_id = SongId,
-            aligned_lyrics = new[] {new {text = Line, start_s = Start, end_s = End}}
+            aligned_words = new object[0],
+            is_streamed = false,
+            waveform_data = new float[0],
+            aligned_lyrics = new[] {new {section = "Verse", words = new[] {
+                new {text = "Offline ", start_s = Start, end_s = 2.0},
+                new {text = "timing fixture", start_s = 2.5, end_s = End}
+            }}}
         });
         browser.CoreWebView2InitializationCompleted += delegate {
             var core = browser.CoreWebView2;
@@ -105,7 +119,7 @@ static class LyricsWebViewSmokeTest {
                     contentType = "text/html";
                     reason = "OK";
                     status = 200;
-                } else if (e.Request.Method == "GET" && e.Request.Uri == LyricsUrl) {
+                } else if (offerTiming && e.Request.Method == "GET" && e.Request.Uri == LyricsUrl) {
                     body = fixtureBody;
                     contentType = "application/json";
                     reason = "OK";
@@ -180,7 +194,9 @@ static class LyricsWebViewSmokeTest {
             "OBS state did not expose the opted-in fixture track.");
         Check(media.lyricsSource == "webview" && media.lyricsHttpStatus == 200 && media.lyricsStatus == "ready" &&
             media.lines.Length == 1 && media.lines[0].text == Line &&
-            media.lines[0].start == Start && media.lines[0].end == End,
+            media.lines[0].start == Start && media.lines[0].end == End &&
+            media.lines[0].words != null && media.lines[0].words.Length == 2 &&
+            media.lines[0].words[0].end == 2.0 && media.lines[0].words[1].start == 2.5,
             "OBS state did not contain the native source and exact lyric timing.");
         Console.WriteLine("PASS actual WebView2 response reached the OBS state with exact line timing.");
 
@@ -194,11 +210,32 @@ static class LyricsWebViewSmokeTest {
             Json.Serialize(SongId) + ").lines.length");
         Check(cacheSize == "0", "Revocation did not clear the browser's lyric cache.");
         Console.WriteLine("PASS revocation cleared the OBS lyrics, diagnostics and browser lyric cache.");
+        // At the active-song boundary the normal player must initiate this request
+        // by itself. No fixture script fetch, prefilled LRC or manual retry is used.
+        await (Task)Call(form,"Poll");
+        Check(servedLyrics==1,"No timing request is allowed after revocation.");
+        await (Task)Call(form,"ApplyLyricsConsent",true);
+        int autoPolls=0;
+        await WaitFor(async () => {
+            await (Task)Call(form,"Poll");
+            string report=(string)Call(form,"StateWithLyricsDiagnostics");
+            if(++autoPolls==15) Console.WriteLine("Timing test: replies="+servedLyrics+" requested="+Get<string>(form,"requestedTimingSong")+" "+report);
+            return servedLyrics>=2 && report.Contains(Line);
+        },"Selecting the song without a local timing file did not request and publish v2 word timing.");
+        for(int n=0;n<4;n++)await (Task)Call(form,"Poll");
+        Check(servedLyrics==2,"Repeated playback polls must not issue duplicate timing requests.");
+        Console.WriteLine("PASS consented playback automatically loaded v2 word timings once, with no manual fetch.");
+        offerTiming=false;
+        await (Task)Call(form,"ApplyLyricsConsent",false);
+        await (Task)Call(form,"Poll");
         await CheckReaderLifecycle(form, browser);
+        await CheckSignedInPublicFallback(form, browser);
+        await CheckBackgroundGuestInvitation(form);
     }
 
     static void ServeOfflineSong(WebView2 view, string id, bool fetchLyrics, bool pageAvailable=true,
-        string timedLine=FallbackLine, bool cookiePrompt=false) {
+        string timedLine=FallbackLine, bool cookiePrompt=false, bool signedIn=false, string visibleLine=PublicLine,
+        string preferenceCookie=null, bool welcomePrompt=false) {
         string songUrl = "https://suno.com/song/" + id;
         Action configure = delegate {
             var core = view.CoreWebView2;
@@ -211,11 +248,11 @@ static class LyricsWebViewSmokeTest {
                     var clip = new {id=id,is_public=true,metadata=new {prompt="Do not show the raw prompt",has_vocal=true}};
                     string frame = "0:" + Json.Serialize(clip);
                     body = "<!doctype html><meta charset='utf-8'><title>Offline song page</title>" +
-                        "<link rel='canonical' href='" + songUrl + "'><main id='site'" + (cookiePrompt?" aria-hidden='true'":"") +
-                        "><button>Log in</button>" +
+                        "<link rel='canonical' href='" + songUrl + "'><main id='site'" + (cookiePrompt||welcomePrompt?" aria-hidden='true'":"") +
+                        (signedIn ? "><button>Owner profile</button>" : "><button>Log in</button>") +
                         "<div role='tablist'><button role='tab' aria-selected='true'>Lyrics</button></div>" +
                         "<div><div><section><div hidden>Do not show the editor</div>" +
-                        "<p class='whitespace-pre-wrap'>" + PublicLine + "</p></section></div></div></main>" +
+                        "<p class='whitespace-pre-wrap'>" + visibleLine + "</p></section></div></div></main>" +
                         "<script>self.__next_f=[];</script>" +
                         "<script>self.__next_f.push(" + Json.Serialize(new object[] {1,frame}) + ");</script>";
                     if(cookiePrompt)
@@ -228,10 +265,12 @@ static class LyricsWebViewSmokeTest {
                             "<div id='cmp-second-layer' hidden role='dialog' aria-modal='true' aria-labelledby='cmp-second-layer-message'>" +
                             "<h2 id='cmp-second-layer-message'>Cookie preferences</h2><button id='cmp-second-layer-btn-save'>Save</button>" +
                             "<button id='cmp-second-layer-btn-deny-all' onclick=\"window.cookieChoice='reject';this.parentElement.remove();" +
-                            "document.getElementById('guest-welcome').hidden=false\">Reject All</button></div>" +
-                            "<div id='guest-welcome' hidden role='dialog' aria-modal='true' aria-labelledby='welcome-title'>" +
+                            (preferenceCookie==null?"":"document.cookie='" + preferenceCookie + "=reject; path=/; Secure';") +
+                            "document.getElementById('guest-welcome').hidden=false\">Reject All</button></div>";
+                    if(cookiePrompt||welcomePrompt)
+                        body+="<div id='guest-welcome'" + (welcomePrompt?"":" hidden") + " role='dialog' aria-modal='true' aria-labelledby='welcome-title'>" +
                             "<h2 id='welcome-title'>Join Fixture artist on Suno</h2><p>Like what you hear? Make your own music.</p>" +
-                            "<button aria-label='Close' onclick=\"this.parentElement.remove();" +
+                            "<button aria-label='Close' onclick=\"window.welcomeClicks=(window.welcomeClicks||0)+1;this.parentElement.remove();" +
                             "document.getElementById('site').removeAttribute('aria-hidden')\">Close</button></div>";
                     contentType = "text/html";
                     reason = "OK";
@@ -354,8 +393,11 @@ static class LyricsWebViewSmokeTest {
         await fallback.CoreWebView2.ExecuteScriptAsync("void fetch(" + Json.Serialize(LyricsPath) +
             ", {credentials: 'omit'}).then(response => response.json())");
         try {
-            await WaitFor(() => Json.Serialize(Get<LyricsObservationLog>(form, "lyricsObservation").Snapshot(SongId))
-                    .Contains("\"stage\":\"Accepted\""), "The hidden WebView did not deliver its timed lyric response.");
+            // A parallel automatic lookup may have already supplied an accepted
+            // HTTP status without any words. Wait for this exact song and line.
+            await WaitFor(async () => await browser.CoreWebView2.ExecuteScriptAsync(
+                "window.SunoMiniMedia.ensure("+Json.Serialize(SongId)+").lines[0]?.text")==Json.Serialize(FallbackLine),
+                "The hidden WebView did not deliver its timed lyric response.");
         } catch (TimeoutException) {
             Console.Error.WriteLine(Json.Serialize(Get<LyricsObservationLog>(form, "lyricsObservation").Snapshot(SongId)));
             throw;
@@ -429,6 +471,156 @@ static class LyricsWebViewSmokeTest {
         Check(!page.Visible && ReaderField<WebView2>(reader, "view") == null && nextView.IsDisposed,
             "Closing the manual page with lyrics off retained its WebView.");
         Console.WriteLine("PASS offline public fallback, same-song retry retention and replacement, failure status, track change, and manual navigation.");
+    }
+
+    static async Task<bool> HasCookie(WebView2 view, string url, string name) {
+        var cookies = await view.CoreWebView2.CookieManager.GetCookiesAsync(url);
+        return cookies.Any(cookie => cookie.Name == name);
+    }
+
+    static async Task<Snapshot> ReadObs(PlayerForm form) {
+        var endpoint = (IPEndPoint)Get<TcpListener>(form, "listener").LocalEndpoint;
+        using (var client = new WebClient { Encoding = Encoding.UTF8 }) {
+            string state = await client.DownloadStringTaskAsync("http://127.0.0.1:" + endpoint.Port + "/state");
+            Check(!state.Contains(OwnerDraft), "Signed-in draft text was sent to OBS.");
+            return Json.Deserialize<Snapshot>(state);
+        }
+    }
+
+    static async Task CheckSignedInPublicFallback(PlayerForm form, WebView2 browser) {
+        const string isolatedTiming = "Timing delivered to the signed-in reader fixture";
+        const string ignoredTiming = "Timing delivered to the untrusted public text fixture";
+        string songUrl = "https://suno.com/song/" + SongId;
+        await (Task)Call(form, "ApplyLyricsConsent", false);
+        await (Task)Call(form, "Poll");
+        var owner = browser.CoreWebView2.CookieManager.CreateCookie(OwnerCookie, "fixture-owner", "suno.com", "/");
+        owner.IsSecure=true;
+        owner.IsHttpOnly=true;
+        browser.CoreWebView2.CookieManager.AddOrUpdateCookie(owner);
+        Check(await HasCookie(browser, songUrl, OwnerCookie), "The primary profile did not store the test owner cookie.");
+
+        var lyricStatus = Get<Label>(form, "lyricsTrackStatus");
+        var action = Get<Button>(form, "lyricsTrackAction");
+        OfficialLyricsReader reader = null;
+        WebView2 signedIn = null, guest = null;
+        await (Task)Call(form, "ApplyLyricsConsent", true);
+        if(!Get<SavedSettings>(form, "settings").lyricsEnabled)action.PerformClick();
+        await WaitFor(() => {
+            Call(form, "Render");
+            reader=Get<OfficialLyricsReader>(form, "lyricsReader");
+            return reader!=null;
+        }, "The signed-in fallback reader was not created.");
+        signedIn=ReaderField<WebView2>(reader, "view");
+        Check(signedIn!=null,"The signed-in default WebView was not created with the reader.");
+        ServeOfflineSong(signedIn, SongId, true, timedLine:isolatedTiming, signedIn:true, visibleLine:OwnerDraft);
+        var page=ReaderField<Form>(reader, "page");
+        page.ControlAdded+=delegate(object sender, ControlEventArgs e) {
+            var candidate=ReaderField<WebView2>(reader, "publicView");
+            if(candidate==null||candidate!=e.Control)return;
+            guest=candidate;
+            ServeOfflineSong(guest, SongId, true, timedLine:ignoredTiming, cookiePrompt:true,
+                visibleLine:IsolatedPublicLine, preferenceCookie:GuestCookie);
+        };
+        try {
+            await WaitFor(() => {
+                Call(form, "Render");
+                return guest!=null&&action.Text=="Cookie設定を開く";
+            }, "The signed-in song panel did not lead to a guest-profile cookie prompt.", 90);
+        } catch(TimeoutException) {
+            Console.Error.WriteLine("Signed-in fixture: "+signedIn.Source+" / "+(signedIn.CoreWebView2==null?"not initialized":signedIn.CoreWebView2.DocumentTitle));
+            Console.Error.WriteLine("Guest fixture: "+(guest==null?"not created":(guest.Source+" / "+(guest.CoreWebView2==null?"not initialized":guest.CoreWebView2.DocumentTitle))));
+            Console.Error.WriteLine("Lyric status: "+lyricStatus.Text);
+            throw;
+        }
+        page.Opacity=0;
+        page.StartPosition=FormStartPosition.Manual;
+        page.Location=form.Location;
+        Check(!page.Visible&&signedIn!=guest&&guest.CoreWebView2.Profile.ProfileName!=signedIn.CoreWebView2.Profile.ProfileName,
+            "The signed-in and public lyrics readers did not use distinct browser profiles.");
+        Check(await HasCookie(signedIn, songUrl, OwnerCookie), "The timed reader lost access to the current account's test cookie.");
+        Check(!await HasCookie(guest, songUrl, OwnerCookie), "The public reader inherited the signed-in owner's test cookie.");
+        Check((await signedIn.CoreWebView2.ExecuteScriptAsync("document.querySelector('section p').textContent")).Contains(OwnerDraft),
+            "The signed-in fixture did not actually display the owner's draft.");
+        var before = await ReadObs(form);
+        Check(before.track!=null&&before.track.id==SongId&&(before.track.media==null||String.IsNullOrEmpty(before.track.media.publicLyrics)),
+            "OBS received public text before the new guest profile's cookie choice.");
+
+        action.PerformClick();
+        Check(page.Visible&&guest.Visible&&!signedIn.Visible, "The cookie action did not open the exact guest view requiring a choice.");
+        await guest.CoreWebView2.ExecuteScriptAsync("document.getElementById('cmp-first-layer-btn-customize').click();"+
+            "document.getElementById('cmp-second-layer-btn-deny-all').click();");
+        await WaitFor(() => {
+            Call(form, "Render");
+            return action.Text=="公式画面を開く"&&lyricStatus.Text.Contains("案内を閉じる");
+        }, "The isolated guest invitation remained inaccessible after the explicit cookie choice.");
+        await guest.CoreWebView2.ExecuteScriptAsync("document.querySelector('#guest-welcome button[aria-label=Close]').click()");
+        await WaitFor(async () => {
+            Call(form, "Render");
+            var state = await ReadObs(form);
+            return state.track!=null&&state.track.media!=null&&state.track.media.publicLyrics==IsolatedPublicLine&&lyricStatus.Text.Contains("時刻情報なし");
+        }, "Main UI and OBS did not publish the exact guest-visible text after the operator dismissed the prompts.");
+        Check(await HasCookie(guest, songUrl, GuestCookie), "The guest preference was not written to the public profile.");
+        Check(!await HasCookie(signedIn, songUrl, GuestCookie), "The guest preference leaked to the shared signed-in profile.");
+        Console.WriteLine("PASS signed-in draft stayed out of OBS while the isolated public reader published the visible guest lyrics and retained its own cookie choice.");
+
+        string fetch = "void fetch(" + Json.Serialize(LyricsPath) + ").then(response=>response.json()).then(payload=>{ " +
+            "window.fixtureTimingReceived=payload.aligned_lyrics[0].text; });";
+        await guest.CoreWebView2.ExecuteScriptAsync(fetch);
+        await WaitFor(async () => await guest.CoreWebView2.ExecuteScriptAsync("window.fixtureTimingReceived") == Json.Serialize(ignoredTiming),
+            "The isolated guest fixture did not actually receive the unobserved timed response.");
+        await (Task)Call(form, "Poll");
+        var publicState = await ReadObs(form);
+        Check(publicState.track!=null&&publicState.track.media!=null&&publicState.track.media.publicLyrics==IsolatedPublicLine&&
+            (publicState.track.media.lines==null||publicState.track.media.lines.Length==0),
+            "The public-text reader published timing from its isolated browser instead of the authorized playback path.");
+        await signedIn.CoreWebView2.ExecuteScriptAsync(fetch);
+        await WaitFor(async () => {
+            await (Task)Call(form, "Poll");
+            var state = await ReadObs(form);
+            return state.track!=null&&state.track.media!=null&&state.track.media.lines!=null&&
+                state.track.media.lines.Any(line=>line.text==isolatedTiming)&&lyricStatus.Text=="歌詞同期済み";
+        }, "Authorized timing did not replace public text in the main status and OBS state.");
+        await (Task)Call(form, "ApplyLyricsConsent", false);
+        var revoked = await ReadObs(form);
+        Check(revoked.track!=null&&revoked.track.id==SongId&&Get<OfficialLyricsReader>(form,"lyricsReader")==null&&
+            (revoked.track.media==null||String.IsNullOrEmpty(revoked.track.media.publicLyrics)&&
+                (revoked.track.media.lines==null||revoked.track.media.lines.Length==0)),
+            "Revoking consent left isolated public text or shared timing available while the track remained selected.");
+        Console.WriteLine("PASS isolated public text stayed untimed, authorized timing replaced it, and revocation cleared both paths.");
+    }
+
+    static async Task CheckBackgroundGuestInvitation(PlayerForm form) {
+        var settings = Get<SavedSettings>(form, "settings");
+        Check(settings.officialLyricsConsent == false && Get<OfficialLyricsReader>(form, "lyricsReader") == null,
+            "A player with consent revoked must not start a lyrics reader.");
+        await (Task)Call(form, "ApplyLyricsConsent", true);
+        OfficialLyricsReader reader = null;
+        await WaitFor(() => {
+            Call(form, "Render");
+            reader = Get<OfficialLyricsReader>(form, "lyricsReader");
+            return reader != null;
+        }, "Ordinary startup did not create a reader for the selected song after consent.");
+
+        var shared = ReaderField<WebView2>(reader, "view");
+        var page = ReaderField<Form>(reader, "page");
+        WebView2 isolated = null;
+        Check(shared != null && !page.Visible, "The public song page was not loaded in the background.");
+        ServeOfflineSong(shared, SongId, false, welcomePrompt:true);
+        page.ControlAdded += delegate(object sender, ControlEventArgs e) {
+            if (e.Control != ReaderField<WebView2>(reader, "publicView")) return;
+            isolated = (WebView2)e.Control;
+            ServeOfflineSong(isolated, SongId, false, visibleLine:IsolatedPublicLine, welcomePrompt:true);
+        };
+        await WaitFor(async () => {
+            Call(form, "Render");
+            var state = await ReadObs(form);
+            return isolated != null && state.track != null && state.track.media != null &&
+                state.track.media.publicLyrics == IsolatedPublicLine;
+        }, "Ordinary startup did not clear the hidden guest invitation and publish the public lyrics.");
+        Check(!page.Visible && await shared.CoreWebView2.ExecuteScriptAsync("window.welcomeClicks || 0") == "0" &&
+            await isolated.CoreWebView2.ExecuteScriptAsync("window.welcomeClicks || 0") == "1",
+            "The ordinary player must leave the shared profile alone and click Close only once in the isolated view.");
+        Console.WriteLine("PASS ordinary startup dismisses only the background public reader's guest invitation and publishes the lyrics to OBS.");
     }
 
     [STAThread]

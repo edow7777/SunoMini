@@ -5,9 +5,17 @@
   let pathname = location.pathname;
   let generation = Math.floor(Math.random() * 2147483647);
   let lyricsRevision = 0;
+  let timingRequest = null;
+  let rateLimitedUntil = 0;
+  function cancelTiming() {
+    const pending = timingRequest;
+    timingRequest = null;
+    if (pending) pending.abort();
+  }
   function advanceGeneration() { generation = (generation + 1) % 2147483647; }
   function observationToken() {
     if (location.pathname !== pathname) {
+      cancelTiming();
       pathname = location.pathname;
       advanceGeneration();
       entries.clear();
@@ -145,7 +153,53 @@
     if (lines.length) entry.lyricsRevision = ++lyricsRevision;
     return true;
   }
+  // Explicitly dispatched by the opted-in native player, never by ensure().
+  // WebView2 observes the response with the same ID checks and bounded parser as
+  // the site's own requests. The browser alone handles its same-origin session.
+  function requestTiming(id) {
+    if (!validId(id) || location.origin !== 'https://suno.com' ||
+        !/^\/(album|playlist)\/[a-f\d-]{36}\/?$/i.test(location.pathname) ||
+        window.SunoMini?.expectsLyrics(id) !== true || Date.now() < rateLimitedUntil) return false;
+    observationToken();
+    cancelTiming();
+    const job = new AbortController();
+    timingRequest = job;
+    const timeout = setTimeout(() => job.abort(), 12000);
+    void (async () => {
+      try {
+        const response = await window.fetch('/a/api/gen/' + id + '/aligned_lyrics/v2/', {
+          method: 'GET', credentials: 'same-origin', redirect: 'error', mode: 'same-origin',
+          cache: 'no-store', signal: job.signal
+        });
+        // WebView2 GetContentAsync can wait forever if the initiator leaves
+        // its response stream unread. Drain without storing or decoding a copy.
+        if (response.ok && response.body) {
+          const stream = response.body.getReader();
+          let received = 0;
+          try {
+            for (;;) {
+              const {done, value} = await stream.read();
+              if (done) break;
+              received += value.byteLength;
+              if (received > 2000000) { job.abort(); break; }
+            }
+          } finally { stream.releaseLock(); }
+        }
+        if (response.status === 429) {
+          const hint = response.headers?.get('Retry-After');
+          const wait = /^\d+$/.test(hint || '') ? Number(hint) * 1000 : Date.parse(hint) - Date.now();
+          rateLimitedUntil = Date.now() + Math.max(60000, Number.isFinite(wait) ? wait : 0);
+        }
+      } catch { /* An unavailable endpoint must leave the public page and MCP usable. */ }
+      finally {
+        clearTimeout(timeout);
+        if (timingRequest === job) timingRequest = null;
+      }
+    })();
+    return true;
+  }
   function clearLyrics() {
+    cancelTiming();
     advanceGeneration();
     for (const entry of entries.values()) {
       entry.lines = [];
@@ -155,5 +209,5 @@
       entry.lyricsRevision = 0;
     }
   }
-  window.SunoMiniMedia = {ensure, observationToken, observeLyrics, clearLyrics};
+  window.SunoMiniMedia = {ensure, observationToken, observeLyrics, clearLyrics, requestTiming, cancelTiming};
 })();

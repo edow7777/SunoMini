@@ -214,6 +214,9 @@ public static class OfficialMcpLyricsTransportTests {
         State(tool(TextToolResult(new {message="insufficient_scope",code="unauthorized"},true)),
             "unauthorized","Text mentioning scope is not a typed failure");
         State(tool(TextToolResult(new {code="rate_limited"},true)),"transient","Dispatched tool transient error");
+        State(tool(TextToolResult(new {code="not_found"},true)),"not-found","Alignment tool cannot find the requested resource");
+        State(tool(TextToolResult(new {message="not_found"},true)),"error","Unstructured text does not identify a missing alignment resource");
+        State(tool(TextToolResult(Payload(Id,"not_found",null))),"error","An unknown success status does not identify a tool error");
         State(tool(new {isError="false",structuredContent=Payload(Id,"complete",ValidWords())}),"error","Malformed isError flag");
         var ambiguous=new {content=new[]{
             new {type="text",text=Json.Serialize(Payload(Id,"complete",ValidWords()))},
@@ -226,6 +229,10 @@ public static class OfficialMcpLyricsTransportTests {
         State(Fetch(Scripted(Init(),Initialized(),List(),Response(injected))),"error","Envelope cannot combine error and result");
         string dispatched=Json.Serialize(new {jsonrpc="2.0",id=CallId,error=new {code=-32603,data=new {code="unauthorized"}}});
         State(Fetch(Scripted(Init(),Initialized(),List(),Response(dispatched))),"unauthorized","RPC-dispatched authorization error");
+        Func<int,HttpResponseMessage> missing=id=>Response(Json.Serialize(new {jsonrpc="2.0",id=id,error=new {code=-32603,data=new {code="not_found"}}}));
+        State(Fetch(Scripted(Init(),Initialized(),List(),missing(CallId))),"not-found","RPC-dispatched missing alignment resource");
+        State(Fetch(Scripted(Init(),Initialized(),missing(2))),"error","Tool discovery failure is not a missing song");
+        State(Fetch(Scripted(missing(1))),"error","Initialize failure is not a missing song");
         State(Fetch(Scripted(Init(),Initialized(),List(),Response(Envelope(1,TextToolResult(Payload(Id,"complete",ValidWords())))))),"error","Wrong response request ID");
 
         State(Fetch(Scripted(new HttpResponseMessage(HttpStatusCode.Unauthorized))),"unauthorized","HTTP 401");
@@ -246,6 +253,7 @@ public static class OfficialMcpLyricsTransportTests {
         State(Fetch(Scripted(inconsistentStatus)),"unauthorized","HTTP challenge requires forbidden status");
         State(Fetch(Scripted(new HttpResponseMessage((HttpStatusCode)429))),"transient","HTTP 429");
         State(Fetch(Scripted(Init(),Initialized(),new HttpResponseMessage(HttpStatusCode.NotFound))),"transient","Expired issued session");
+        State(Fetch(Scripted(Init(false),Initialized(),List(),new HttpResponseMessage(HttpStatusCode.NotFound))),"error","Untyped HTTP 404 is not a missing song");
         var redirect=new HttpResponseMessage(HttpStatusCode.Found);
         redirect.Headers.Location=new Uri("https://untrusted.invalid/other");
         var noRedirect=Scripted(redirect);

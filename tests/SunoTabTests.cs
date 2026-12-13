@@ -37,7 +37,7 @@ static class SunoTabTests {
             form.ClientRectangle.Contains(action.Bounds),layout+" actionable login warning fits above track details");
     }
     static void HeaderFits(PlayerForm form) {
-        Control[] common={Get<Control>(form,"onTop"),Get<Control>(form,"theme"),Get<Control>(form,"minimize"),Get<Control>(form,"close"),Get<Control>(form,"playerTab"),Get<Control>(form,"sunoTab"),Get<Control>(form,"lyricsSettings")};
+        Control[] common={Get<Control>(form,"onTop"),Get<Control>(form,"theme"),Get<Control>(form,"minimize"),Get<Control>(form,"close"),Get<Control>(form,"playerTab"),Get<Control>(form,"sunoTab"),Get<Control>(form,"lyricsSettings"),Get<Control>(form,"lyricsCardButton")};
         for(int i=0;i<common.Length;i++) {
             Check(common[i].Visible&&common[i].Left>=0&&common[i].Right<=form.ClientSize.Width,"common header/tab control fits");
             for(int j=0;j<i;j++)Check(!common[i].Bounds.IntersectsWith(common[j].Bounds),"common controls do not overlap");

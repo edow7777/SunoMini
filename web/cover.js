@@ -265,8 +265,9 @@
     'mcp-transient': 'Sunoに接続できません。しばらくしてから自動で再試行します',
     'mcp-unauthorized': '本体の「歌詞同期」からSunoに再接続してください',
     'mcp-insufficient-scope': 'Sunoが歌詞取得に必要な権限を求めています。本体の「歌詞同期」から再接続してください',
+    'mcp-not-found': '現在のSuno接続ではこの曲の同期時刻を取得できませんでした',
     'mcp-error': 'Sunoからこの曲の同期歌詞を取得できませんでした',
-    'mcp-unavailable': 'Sunoにこの曲の同期歌詞はありません'
+    'mcp-unavailable': 'Suno連携でこの曲の同期歌詞を取得できません'
   };
   function renderLyrics(position) {
     const media = track.media?.id === track.id ? track.media : null;
@@ -275,11 +276,12 @@
     renderPublicLyrics(publicLyrics);
     const {index} = SunoLyricsTimeline.at(lines, position);
     const text = lines[index]?.text || '';
-    const blankCue = media?.lyricsSource === 'local-lrc' && index >= 0 && text === '';
+    const isLrc = media?.lyricsSource === 'local-lrc' || media?.lyricsSource === 'shared-lrc';
+    const blankCue = isLrc && index >= 0 && text === '';
     setText('previous', blankCue ? '' : lines[index - 1]?.text || '');
     setText('next', blankCue ? '' : lines[index + 1]?.text || '');
     setText('current', text);
-    const instrumentalAt = index >= 0 && media.lyricsSource !== 'local-lrc' ? Number(lines[index].end) + 3 : Infinity;
+    const instrumentalAt = index >= 0 && !isLrc ? Number(lines[index].end) + 3 : Infinity;
     const status = media?.lyricsStatus || 'waiting';
     const message = publicLyrics ? '' : lines.length ? (index < 0 ? 'INTRO' : position > instrumentalAt ? 'INSTRUMENTAL' : '') :
       localCover ? lyricsMessages[status] || '同期歌詞の取得状態を確認してください' : '';

@@ -17,6 +17,32 @@ public partial class PlayerForm {
     }
 
     string lyricsContextSong;
+    string requestedTimingSong;
+    int timingDispatch;
+
+    // One request per selection after checking on-disk timing. Never extract
+    // authentication data, or forward the library grant to the web player.
+    async void RequestCurrentTiming(string songId,bool retry=false) {
+        if(closing||songId==null||(!retry&&requestedTimingSong==songId)||!initialized||
+            settings.officialLyricsConsent!=true||!settings.lyricsEnabled||web.CoreWebView2==null||
+            !IsSunoDocument(web.Source)||CurrentLyricsSongId()!=songId)return;
+        requestedTimingSong=songId;
+        int dispatch=++timingDispatch;
+        try {
+            string result=await web.CoreWebView2.ExecuteScriptAsync(
+                "window.SunoMiniMedia?.requestTiming("+json.Serialize(songId)+")");
+            if(result!="true"&&dispatch==timingDispatch&&!closing)
+                System.Diagnostics.Trace.WriteLine("Suno timing was not requested for the current page.");
+        } catch(Exception) {System.Diagnostics.Trace.WriteLine("Suno timing request unavailable.");}
+    }
+    async void CancelCurrentTiming() {
+        if(requestedTimingSong==null)return;
+        requestedTimingSong=null;
+        timingDispatch++;
+        if(closing||!initialized||web.CoreWebView2==null||!IsSunoDocument(web.Source))return;
+        try {await web.CoreWebView2.ExecuteScriptAsync("window.SunoMiniMedia?.cancelTiming()");}
+        catch(Exception) {System.Diagnostics.Trace.WriteLine("Suno timing page was already closed.");}
+    }
     readonly Stopwatch lyricsContextElapsed=new Stopwatch();
     TrackMedia currentLyricsMedia;
     TrackLyricsRetry currentLyricsRetry;
@@ -41,6 +67,7 @@ public partial class PlayerForm {
     }
 
     void ResetCurrentLyrics() {
+        CancelCurrentTiming();
         if(lyricsContextSong!=null)localLyrics.Clear();
         lyricsContextSong=null;
         lyricsContextElapsed.Reset();
@@ -81,6 +108,8 @@ public partial class PlayerForm {
         lyricsContextSong=songId;
         var local=localLyrics.Find(songId);
         bool pageTiming=HasTimedLyrics(media);
+        // A distributed LRC fills missing timing. Keep live word timing if the page already supplied it.
+        if(pageTiming&&local!=null&&local.Source==LocalLyricsStore.SharedLrcSource)local=null;
         bool fallback=localLyrics.HasChecked(songId)&&local==null&&!pageTiming;
         var retry=currentLyricsRetry;
         bool retrying=retry!=null&&!retry.Failed;
@@ -88,6 +117,7 @@ public partial class PlayerForm {
         var online=connectedLyrics.Find(connected?songId:null);
         currentLyricsConnectionStatus=connected?connectedLyrics.Status:null;
         bool background=fallback&&online==null||retrying&&retry.Page;
+        if(fallback&&online==null)RequestCurrentTiming(songId);
         FollowLyrics(songId,background);
         string text=background&&lyricsReader!=null?lyricsReader.PublicLyricsFor(songId):null;
 
@@ -165,10 +195,14 @@ public partial class PlayerForm {
             bool failed=currentLyricsRetry!=null&&currentLyricsRetry.Failed;
             if(hasTiming) {
                 state=failed?"再取得できませんでした。同期歌詞を表示中":"歌詞同期済み";
-                if(currentLyricsMedia.lyricsSource!=LocalLyricsStore.LrcSource&&currentLyricsMedia.lyricsSource!=LocalLyricsStore.McpSource)
+                if(currentLyricsMedia.lyricsSource!=LocalLyricsStore.LrcSource&&currentLyricsMedia.lyricsSource!=LocalLyricsStore.McpSource&&
+                    currentLyricsMedia.lyricsSource!=LocalLyricsStore.SharedLrcSource)
                     action=TrackLyricsAction.Retry;
             } else if(hasText) {
                 state=failed?"再取得できませんでした。歌詞を全文表示中":"歌詞を全文表示中・時刻情報なし";
+                action=TrackLyricsAction.Retry;
+            } else if(currentLyricsConnectionStatus=="not-found"&&!currentLyricsChecking) {
+                state="現在のSuno接続ではこの曲の同期時刻を取得できません";
                 action=TrackLyricsAction.Retry;
             } else if(failed||currentLyricsConnectionStatus=="transient"||currentLyricsConnectionStatus=="error") {
                 state="この曲の歌詞を取得できませんでした";
@@ -213,13 +247,11 @@ public partial class PlayerForm {
             return;
         }
         if(!settings.lyricsEnabled||lyricsContextSong!=songId)return;
-        if(currentLyricsAction==TrackLyricsAction.Cookie) {
-            if(lyricsReader!=null&&lyricsReader.PromptFor(songId)==OfficialLyricsReader.Prompt.Cookies)
-                FollowLyrics(songId,showPage:true);
-            return;
-        }
-        if(currentLyricsAction==TrackLyricsAction.OpenPage) {
-            FollowLyrics(songId,showPage:true);
+        if(currentLyricsAction==TrackLyricsAction.Cookie||currentLyricsAction==TrackLyricsAction.OpenPage) {
+            if(lyricsReader!=null&&(currentLyricsAction!=TrackLyricsAction.Cookie||
+                lyricsReader.PromptFor(songId)==OfficialLyricsReader.Prompt.Cookies)) {
+                lyricsReader.ShowPublicPage(songId,LyricsPageOwner);
+            }
             return;
         }
         if(currentLyricsAction!=TrackLyricsAction.Retry)return;
@@ -231,6 +263,7 @@ public partial class PlayerForm {
         currentLyricsRetry=new TrackLyricsRetry(currentLyricsMedia==null?null:currentLyricsMedia.WithTrackId(current.track.id),
             pageRevision,connectedLyrics.RevisionFor(songId),page,online);
         if(online)connectedLyrics.Retry(songId);
+        if(page)RequestCurrentTiming(songId,true);
         if(page) {
             if(lyricsReader==null)FollowLyrics(songId,true);
             else lyricsReader.RetryBackground(songId);

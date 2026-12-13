@@ -27,7 +27,7 @@
     const label = element.getAttribute('aria-label') || element.textContent;
     return signInLabel.test(normalizeLabel(label)) && visible(element) && signInLabel.test(elementLabel(element));
   }
-  function sunoLoginState() {
+  function sunoLoginState(includeNavigation = true) {
     if (/^\/(?:auth\/)?(?:log-?in|sign-?in)\/?$/i.test(location.pathname)) {
       for (const element of document.querySelectorAll('main :is(h1, h2, [role="heading"], button, [role="button"])')) {
         const label = elementLabel(element);
@@ -74,6 +74,7 @@
       }
     }
     if (visibleSignIn) return 'signed-out';
+    if (!includeNavigation) return '';
     const navigation = ':is([data-collapsed][data-show-content], nav, aside, header, [role="navigation"], [role="banner"])';
     for (const control of document.querySelectorAll(navigation + ' :is(button, [role="button"], a[href^="/sign-in"], a[href^="/login"])')) {
       if (visibleLoginControl(control)) return 'signed-out';
@@ -129,6 +130,7 @@
   let remaining = [], history = [], cursor = -1, queueSignature = '';
   let requestedId = '', pausedRequestId = '', requestVersion = 0, exhausted = false, wantsPaused = false;
   let requestAttempts = 0, lastRequestAt = 0;
+  let requestOriginId = '', startRecovery = null;
   let lastStartTriggerFound = false;
   let volume = 0.5;
   let error = '';
@@ -148,6 +150,7 @@
       queue = []; disabledIds.clear(); expected = 0; managed = false; requestedId = ''; pausedRequestId = ''; exhausted = false;
       remaining = []; history = []; cursor = -1; queueSignature = ''; error = '';
       refreshedTitle = null; retainedTrack = null; deferredTrackId = ''; deferredOrder = null;
+      startRecovery = null;
       requestVersion++; queueGeneration++; playlistId = location.pathname;
     }
     if (refreshedTitle !== null) return;
@@ -257,21 +260,32 @@
     deferredTrackId = '';
     deferredOrder = null;
   }
-  function playIndex(index) {
+  function playIndex(index, allowStartRecovery = false) {
     collect();
     if (!available()) { error = 'プレイリストの全曲を読み込み中です。SUNO画面を確認してください。'; return false; }
     if (!Number.isInteger(index) || index < 0 || index >= queue.length) return false;
     const target = queue[index];
     if (!enabled(target.id)) { error = 'この曲は一時OFFです。目マークまたはSpaceでONに戻せます。'; return false; }
     const element = audio();
-    const same = currentId() === target.id && element && (!requestedId || requestedId === target.id);
+    const activeId = currentId();
+    const same = activeId === target.id && element && (!requestedId || requestedId === target.id);
     const trigger = same ? null : rowButton(target.id);
     lastStartTriggerFound = !!trigger;
+    // On navigation, SUNO may already show this track while its media is still
+    // uninitialized. Use SUNO's start action to attach the source instead of
+    // asking the uninitialized element to play it.
+    const needsPlaybarStart = allowStartRecovery && same && element.paused && !element.ended &&
+      !element.seeking && element.currentTime === 0 && element.played?.length === 0 && element.readyState === 0;
+    const playControl = needsPlaybarStart ? button('play') : null;
+    if (needsPlaybarStart && (playbackBlocked(sunoLoginState()) || !playControl || !visible(playControl) ||
+        playControl.disabled || playControl.getAttribute('aria-disabled') === 'true')) {
+      error = 'SUNO画面で再生ボタンを一度押してください。'; return false;
+    }
     const triggerReady = trigger && trigger.getAttribute('aria-disabled') !== 'true';
     if (!same && !trigger && refreshedTitle !== null) {
       if (!deferredOrder) deferredOrder = {history: history.slice(), cursor, remaining: remaining.slice(), exhausted};
       error = ''; exhausted = false; wantsPaused = false; pausedRequestId = '';
-      requestedId = ''; deferredTrackId = target.id; requestVersion++;
+      requestedId = ''; startRecovery = null; deferredTrackId = target.id; requestVersion++;
       return true;
     }
     if (!same && !triggerReady && element?.currentSrc) { error = '曲の再生ボタンが見つかりません。SUNO画面を確認してください。'; return false; }
@@ -279,10 +293,14 @@
     clearDeferredTrack(false);
     const version = ++requestVersion;
     requestedId = target.id;
+    requestOriginId = activeId;
+    startRecovery = allowStartRecovery && !same ? {initialSource: element?.currentSrc || ''} : null;
     requestAttempts = 0; lastRequestAt = Date.now();
     managed = true;
     transition = Date.now() + 8000;
-    if (same) {
+    if (playControl) {
+      playControl.click();
+    } else if (same) {
       element.currentTime = 0;
       element.volume = volume;
       element.play().catch(() => { if (version === requestVersion) { requestedId = ''; error = 'SUNO画面で再生ボタンを一度押してください。'; } });
@@ -291,17 +309,18 @@
     }
     return true;
   }
-  function start(index) { if (!playIndex(index)) return false; resetOrder(queue[index].id); return true; }
+  function start(index, allowStartRecovery = false) { if (!playIndex(index, allowStartRecovery)) return false; resetOrder(queue[index].id); return true; }
   function startTrack(id, token) {
     collect();
-    return token === queueToken() && start(queue.findIndex(track => track.id === id));
+    return token === queueToken() && start(queue.findIndex(track => track.id === id), true);
   }
-  function pause() { clearDeferredTrack(true); wantsPaused = true; pausedRequestId = requestedId; const control = button('pause'); if (control) control.click(); else audio()?.pause(); }
+  function pause() { clearDeferredTrack(true); startRecovery = null; wantsPaused = true; pausedRequestId = requestedId; const control = button('pause'); if (control) control.click(); else audio()?.pause(); }
   function canResumeRetained() {
     return retainedTrack !== null && retainedTrack.id === currentId() && !!audio() && !audio().ended;
   }
   async function resume() {
     collect();
+    startRecovery = null;
     const resumeRetained = canResumeRetained();
     if (!available() || (!resumeRetained && !enabledIds().length)) return false;
     const index = queue.findIndex(t => t.id === currentId() && enabled(t.id));
@@ -384,7 +403,7 @@
     collect();
     return setTrackEnabled(id, !enabled(id), token);
   }
-  function seek(value) { const element = audio(); if (element && Number.isFinite(element.duration) && Number.isFinite(value)) element.currentTime = Math.max(0, Math.min(value, element.duration)); }
+  function seek(value) { startRecovery = null; const element = audio(); if (element && Number.isFinite(element.duration) && Number.isFinite(value)) element.currentTime = Math.max(0, Math.min(value, element.duration)); }
   function toggle() { if ((requestedId && !wantsPaused) || (audio() && !audio().paused && !audio().ended)) { pause(); return true; } return resume(); }
   function stop() { pause(); seek(0); exhausted = false; }
   function setVolume(value) { if (Number.isFinite(value)) volume = Math.max(0, Math.min(1, value)); if (audio()) audio().volume = volume; }
@@ -416,11 +435,14 @@
     else resetOrder(useRequestedOrder ? saved.id : currentId());
     return true;
   }
+  document.addEventListener('play', event => {
+    if (event.target === audio() && requestedId === currentId()) startRecovery = null;
+  }, true);
   document.addEventListener('playing', event => {
     if (event.target !== audio()) return;
     event.target.volume = volume;
     if (disabledIds.has(currentId())) { event.target.pause(); return; }
-    if (requestedId === currentId()) requestedId = '';
+    if (requestedId === currentId()) { requestedId = ''; startRecovery = null; }
     if (managed && pausedRequestId && pausedRequestId === currentId()) {event.target.pause();pausedRequestId = '';}
   }, true);
   document.addEventListener('ended', event => {
@@ -450,6 +472,62 @@
     return {position: Number.isFinite(position) ? position : 0, positionObservedAt,
       positionRate: movedAt ? element.playbackRate : 0};
   }
+  function playbackBlocked(loginState) {
+    if (loginState === 'playback-limited' || /^(?:just a moment|attention required)/i.test(document.title || '')) return true;
+    if (loginState === 'signed-out' && sunoLoginState(false)) return true;
+    return [...document.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"], iframe[title*="challenge" i], iframe[src*="hcaptcha.com"], iframe[src*="recaptcha"]')].some(element => visible(element));
+  }
+  function retryPlayback(id, element, loginState) {
+    if (!requestedId) return;
+    if (id === requestedId && element && !element.ended &&
+        (element.currentTime > 0 || (!element.paused && element.readyState >= 3))) {
+      requestedId = ''; startRecovery = null; return;
+    }
+    const now = Date.now();
+    if (now >= transition) {
+      if (!wantsPaused) {
+        if (id === requestOriginId && id !== requestedId && element && !element.paused) pause();
+        managed = false;
+        error = '曲の読み込みが完了しませんでした。再生をやり直してください。';
+      }
+      requestedId = ''; startRecovery = null; return;
+    }
+    if (wantsPaused || (id && id !== requestedId && id !== requestOriginId) || playbackBlocked(loginState)) {
+      requestAttempts = 2; startRecovery = null; return;
+    }
+    if (id !== requestedId) {
+      // A row's action can become a pause toggle once its ID is in the playbar.
+      if (requestAttempts < 2 && now - lastRequestAt >= 1000 &&
+          (!element || (element.paused && element.readyState === 0 && !element.currentSrc && !element.src))) {
+        const trigger = rowButton(requestedId);
+        if (trigger && trigger.getAttribute('aria-disabled') !== 'true') {
+          requestAttempts++; lastRequestAt = now; trigger.click();
+        }
+      }
+      return;
+    }
+    const recovery = startRecovery;
+    const source = element?.currentSrc;
+    if (!recovery) return;
+    if (!source || source === recovery.initialSource || /\/(?:sil-100\.mp3|forbidden(?:\.\w+)?)(?:[?#]|$)/i.test(source) ||
+        !element.paused || element.ended || element.seeking || element.error || element.currentTime !== 0 ||
+        element.readyState < 3 || element.played?.length !== 0) {
+      recovery.element = null; return;
+    }
+    if (recovery.element !== element || recovery.source !== source) {
+      recovery.element = element; recovery.source = source; recovery.observedAt = now; return;
+    }
+    if (now - recovery.observedAt < 500 || now - lastRequestAt < 1000) return;
+    // This is the same, still-unstarted media. play() cannot accidentally toggle it to pause.
+    startRecovery = null;
+    const version = requestVersion;
+    element.play().catch(() => {
+      if (version === requestVersion && requestedId === id && !wantsPaused) {
+        requestedId = '';
+        error = 'SUNO画面で再生ボタンを一度押してください。';
+      }
+    });
+  }
   function state(options) {
     collect();
     configure(options);
@@ -458,15 +536,8 @@
     if (element && element !== lastAudio) { lastAudio = element; element.volume = volume; }
     const id = currentId();
     if (element && disabledIds.has(id) && !element.paused) element.pause();
-    // The visible list may arrive before SUNO attaches its playback handlers.
-    // Retry the same request only while no media source has started loading.
-    if (requestedId && !wantsPaused && requestAttempts < 2 && Date.now() - lastRequestAt >= 1000 &&
-        (!element || (element.paused && element.readyState === 0 && !element.currentSrc))) {
-      const trigger = rowButton(requestedId);
-      if (trigger && trigger.getAttribute('aria-disabled') !== 'true') {requestAttempts++;lastRequestAt = Date.now();trigger.click();}
-    }
-    if (requestedId && id === requestedId && element && !element.ended && (element.currentTime > 0 || !element.paused)) requestedId = '';
-    if (requestedId && Date.now() > transition) { requestedId = ''; managed = false; pause(); error = '曲の読み込みが完了しませんでした。再生をやり直してください。'; }
+    const loginState = sunoLoginState();
+    retryPlayback(id, element, loginState);
     ensureOrder();
     const index = queue.findIndex(t => t.id === id);
     if (retainedTrack?.id !== id) retainedTrack = null;
@@ -492,8 +563,9 @@
       requestedPending: !!requestedId, lastStartTriggerFound
     };
     return {
+      obsAudioMutedOrProtected: !element || !!element.muted || !!element.mediaKeys || !!element.error,
       playbackDiagnostics,
-      sunoLoginState: sunoLoginState(),
+      sunoLoginState: loginState,
       playlistUrl: playlistUrl(),
       playlistTitle: refreshedTitle ?? clean(document.querySelector('main h1')?.textContent), expected,
       queueToken: queueToken(),

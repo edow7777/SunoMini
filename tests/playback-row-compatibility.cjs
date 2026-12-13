@@ -1,13 +1,16 @@
 'use strict';
 const assert=require('node:assert/strict'),fs=require('node:fs'),path=require('node:path'),vm=require('node:vm');
 const source=fs.readFileSync(path.join(__dirname,'../player-bridge.js'),'utf8');
-function harness(kind='jp-div',disabled=false,drop=false){
+function harness(kind='jp-div',disabled=false,drop=false,attachPaused=false){
  const ids=['11111111-2222-3333-4444-555555555555','aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee'];
- let selected=-1,clicks=0,now=0;
- const login={controls:[],compactControls:[],dialogs:[],signInPage:[]};
- const audio={paused:true,ended:false,seeking:false,playbackRate:1,currentTime:0,duration:120,readyState:0,networkState:0,error:null,currentSrc:'',src:'',volume:.5,play(){this.paused=false;return Promise.resolve();},pause(){this.paused=true;}};
+ let selected=-1,clicks=0,now=0,playCalls=0,playbarClicks=0;
+ const listeners={};
+ const login={controls:[],compactControls:[],dialogs:[],signInPage:[],blocking:[]};
+ const audio={paused:true,ended:false,seeking:false,playbackRate:1,currentTime:0,duration:120,readyState:0,networkState:0,error:null,currentSrc:'',src:'',volume:.5,played:{length:0},play(){playCalls++;this.paused=false;return Promise.resolve();},pause(){this.paused=true;}};
+ const select=(i,paused)=>{selected=i;audio.paused=paused;audio.currentTime=paused?0:1;audio.readyState=4;audio.networkState=1;audio.currentSrc='https://cdn1.suno.ai/synthetic-private-'+i+'.mp3';};
+ const playbar={...loginElement('Play'),click(){playbarClicks++;audio.error=null;select(selected,false);}};
  const rows=ids.map((id,i)=>{
-  const trigger={getAttribute:n=>n==='aria-disabled'&&disabled?'true':null,click(){clicks++;if(drop)return;selected=i;audio.paused=false;audio.currentTime=1;audio.readyState=4;audio.networkState=1;audio.currentSrc='https://cdn1.suno.ai/synthetic-private.mp3';}};
+  const trigger={getAttribute:n=>n==='aria-disabled'&&disabled?'true':null,click(){clicks++;if(!drop)select(i,attachPaused);}};
   const link={href:'https://suno.com/song/'+id,textContent:'Synthetic private title '+i,closest:s=>s==='[role="group"]'?row:null};
   const row={innerText:'Synthetic private title\n2:00\n',scrollIntoView(){},querySelector(s){
    if(s==='a[href^="/song/"]')return link;
@@ -19,15 +22,17 @@ function harness(kind='jp-div',disabled=false,drop=false){
   }};return row;
  });
  const list={getAttribute:()=>String(rows.length),querySelectorAll:s=>s==='[role="group"][data-clip-status]'?rows:[]};
- const document={visibilityState:'visible',addEventListener(){},querySelector(s){
+ const document={visibilityState:'visible',addEventListener(name,fn){listeners[name]=fn;},querySelector(s){
   if(s==='audio#active-audio-play')return audio;
   if(s==='main h1')return {textContent:'Synthetic private queue'};
+  if(s==='[aria-label="Playbar: Play button"]')return selected>=0&&audio.paused?playbar:null;
   if(s==='a[aria-label^="プレイバー："][href*="/song/"]')return selected>=0?{getAttribute:()=>'/song/'+ids[selected],textContent:'Synthetic private title'}:null;
   return null;
  },querySelectorAll(s){
   if(s==='main ul[aria-label]')return [list];
   if(s==='main ul a[href^="/song/"]')return rows.map(row=>row.querySelector('a[href^="/song/"]'));
   if(s==='dialog[open], [role="dialog"]')return login.dialogs;
+  if(s.includes('iframe[title*="challenge"'))return login.blocking;
   if(s.startsWith(':is([data-collapsed][data-show-content],'))return login.controls;
   if(s==='div.sticky button:has(+ button)')return login.compactControls;
   if(s.startsWith('main :is(h1, h2,'))return login.signInPage;
@@ -36,7 +41,8 @@ function harness(kind='jp-div',disabled=false,drop=false){
  const context={window:{},document,location:{hostname:'suno.com',pathname:'/playlist/synthetic',href:'https://suno.com/playlist/synthetic'},URL,Date:{now:()=>now},console,
   getComputedStyle:element=>({opacity:element.opacity})};
  vm.runInNewContext(source,context);
- return {app:context.window.SunoMini,audio,login,document,clicks:()=>clicks,advance(ms){now+=ms;},navigate(pathname){
+ return {app:context.window.SunoMini,audio,login,document,ids,select,playbar,clicks:()=>clicks,playCalls:()=>playCalls,playbarClicks:()=>playbarClicks,
+  dispatch(name){listeners[name]?.({target:audio});},advance(ms){now+=ms;},navigate(pathname){
   context.location.pathname=pathname;
   context.location.href='https://suno.com'+pathname;
  }};
@@ -65,6 +71,81 @@ test('disabled role button remains unclicked and diagnosed unavailable',()=>{con
 test('pending styled DIV retry is bounded and diagnostics reflect actual media',()=>{
  const h=harness('jp-div',false,true);h.app.state();h.app.start(0);let d=h.app.state().playbackDiagnostics;assert.equal(d.requestedPending,true);assert.equal(d.requestedTriggerAvailable,true);assert.equal(d.audioHasSource,false);assert.equal(d.audioPaused,true);
  for(let i=0;i<10;i++){h.advance(1100);h.app.state();}assert.equal(h.clicks(),3);assert.equal(h.app.state().playbackDiagnostics.requestedPending,false);
+});
+test('a guest header alone leaves existing row retries available',()=>{
+ const h=harness('jp-div',false,true);
+ h.login.controls=[loginElement('Log in')];
+ assert.equal(h.app.state().sunoLoginState,'signed-out');
+ assert(h.app.startTrack(h.ids[0],h.app.state().queueToken));
+ h.advance(1400);h.app.state();
+ assert.equal(h.clicks(),2);
+});
+test('explicit row selection plays newly attached unchanged zero-position media once without clicking the row twice',()=>{
+ const h=harness('jp-div',false,false,true);
+ assert(h.app.startTrack(h.ids[0],h.app.state().queueToken));
+ assert.equal(h.app.state().track.playing,false);
+ h.advance(700);assert.equal(h.app.state().track.playing,false);
+ h.advance(700);assert.equal(h.app.state().track.playing,true);
+ h.advance(700);assert.equal(h.app.state().playbackDiagnostics.requestedPending,false);
+ assert.equal(h.clicks(),1);assert.equal(h.playCalls(),1);
+});
+test('same selected track without playable media starts through the visible official Playbar, including a stale source',()=>{
+ for(const sourceError of [null,{code:4}]){
+  const h=harness();
+  h.select(0,true);h.audio.readyState=0;h.audio.networkState=sourceError?3:2;h.audio.error=sourceError;
+  assert(h.app.startTrack(h.ids[0],h.app.state().queueToken));
+  assert.equal(h.playbarClicks(),1);assert.equal(h.playCalls(),0);assert.equal(h.clicks(),0);
+  assert.equal(h.app.state().track.playing,true);
+ }
+});
+test('same-track startup leaves a disabled Playbar, login modal and human challenge to the official UI',()=>{
+ for(const block of [h=>{h.playbar.disabled=true;},
+    h=>{h.login.dialogs=[loginDialog({heading:[loginElement('Log in to Suno')]})];},
+    h=>{h.login.blocking=[loginElement('Security challenge')];}]){
+  const h=harness();
+  h.select(0,true);h.audio.readyState=0;block(h);
+  assert.equal(h.app.startTrack(h.ids[0],h.app.state().queueToken),false);
+  assert.equal(h.playbarClicks(),0);assert.equal(h.playCalls(),0);assert.equal(h.clicks(),0);
+ }
+});
+test('an unpaused element without playable media or motion does not acknowledge a pending startup',()=>{
+ const h=harness('jp-div',false,false,true);
+ assert(h.app.startTrack(h.ids[0],h.app.state().queueToken));
+ h.audio.paused=false;h.audio.readyState=0;h.audio.networkState=2;
+ assert.equal(h.app.state().playbackDiagnostics.requestedPending,true);
+ h.audio.readyState=3;
+ assert.equal(h.app.state().playbackDiagnostics.requestedPending,false);
+});
+test('an already selected playbar ID prevents row clicks while its source is attaching',()=>{
+ const h=harness('jp-div',false,false,true);
+ assert(h.app.startTrack(h.ids[0],h.app.state().queueToken));
+ h.audio.currentSrc='';h.audio.readyState=0;
+ h.advance(1400);h.app.state();assert.equal(h.clicks(),1);assert.equal(h.playCalls(),0);
+});
+test('observed playback, seeking, user pause and timeout never replay from zero',()=>{
+ for(const cancel of [h=>h.dispatch('play'),h=>{h.audio.played.length=1;},h=>h.app.seek(0),
+    h=>h.app.pause(),h=>h.app.stop(),h=>h.advance(8000)]){
+  const h=harness('jp-div',false,false,true);
+  assert(h.app.startTrack(h.ids[0],h.app.state().queueToken));h.app.state();
+  cancel(h);h.advance(1500);h.app.state();
+  assert.equal(h.playCalls(),0);assert.equal(h.clicks(),1);assert(h.audio.paused);
+ }
+});
+test('retry leaves another track, stale source, sign-in and human verification alone',()=>{
+ for(const block of [h=>h.select(1,false),h=>{h.audio.currentSrc='https://cdn1.suno.ai/sil-100.mp3';},
+    h=>{h.login.dialogs=[loginDialog({heading:[loginElement('Log in to Suno')]})];},
+    h=>{h.login.blocking=[loginElement('Security challenge')];}]){
+  const h=harness('jp-div',false,false,true);
+  assert(h.app.startTrack(h.ids[0],h.app.state().queueToken));h.app.state();
+  block(h);h.advance(1500);h.app.state();h.advance(8000);h.app.state();
+  assert.equal(h.playCalls(),0);assert.equal(h.clicks(),1);
+  if(h.app.state().track.id===h.ids[1])assert(!h.audio.paused);
+ }
+ const h=harness('jp-div',false,false,true);
+ h.select(0,true);const oldSource=h.audio.currentSrc;
+ assert(h.app.startTrack(h.ids[1],h.app.state().queueToken));h.audio.currentSrc=oldSource;
+ h.app.state();h.advance(1500);h.app.state();
+ assert.equal(h.playCalls(),0);
 });
 test('diagnostics use strict bool and integer allowlist without text URLs IDs or auth',()=>{
  const h=harness();h.app.state();h.app.start(0);h.audio.error={code:3,message:'Synthetic private error'};const d=h.app.state().playbackDiagnostics;

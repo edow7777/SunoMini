@@ -253,13 +253,13 @@ internal sealed class OfficialMcpLyricsClient {
 
     static McpLyricFetch ReadToolResult(Dictionary<string,object> reply,string id,JavaScriptSerializer json) {
         if(reply==null)return new McpLyricFetch("error");
-        if(reply.ContainsKey("error"))return new McpLyricFetch(DispatchError(Row(Value(reply,"error"))));
+        if(reply.ContainsKey("error"))return new McpLyricFetch(DispatchError(Row(Value(reply,"error")),alignmentCall:true));
         var result=Row(Value(reply,"result"));
         if(result==null)return new McpLyricFetch("error");
         Dictionary<string,object> data=ToolObject(result,json);
         if(result.ContainsKey("isError")&&!Object.Equals(Value(result,"isError"),false)) {
             if(!Object.Equals(Value(result,"isError"),true))return new McpLyricFetch("error");
-            return new McpLyricFetch(DispatchError(data));
+            return new McpLyricFetch(DispatchError(data,alignmentCall:true));
         }
         if(!String.Equals(Value(data,"audio_id") as string,id,StringComparison.OrdinalIgnoreCase))
             return new McpLyricFetch("error");
@@ -302,9 +302,10 @@ internal sealed class OfficialMcpLyricsClient {
         }
         return false;
     }
-    static string DispatchError(Dictionary<string,object> error) {
+    static string DispatchError(Dictionary<string,object> error,bool alignmentCall=false) {
         var data=Row(Value(error,"data"))??Row(Value(error,"error"))??error;
         object code=Value(data,"code");
+        if(alignmentCall&&Object.Equals(code,"not_found"))return "not-found";
         if(Object.Equals(code,"insufficient_scope"))return "insufficient-scope";
         if(Object.Equals(code,401)||Object.Equals(code,403)||Object.Equals(code,"unauthorized")||
             Object.Equals(code,"forbidden"))return "unauthorized";
